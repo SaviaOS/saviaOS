@@ -13,6 +13,10 @@ try:
     import savia_i18n
 except Exception:
     savia_i18n = None
+try:
+    import savia_apps
+except Exception:
+    savia_apps = None
 
 
 def _t(key: str, default: str = "") -> str:
@@ -117,6 +121,8 @@ def parse_args_target(args: list[str]) -> tuple[str, str]:
             param = a.split("=", 1)[1].strip()
         elif a.startswith("--inbox="):
             param = a.split("=", 1)[1].strip()
+        elif a.startswith("--store="):
+            param = a.split("=", 1)[1].strip()
         elif a.startswith("--tab="):
             param = a.split("=", 1)[1].strip()
         elif a == "--voice":
@@ -128,7 +134,7 @@ def parse_args_target(args: list[str]) -> tuple[str, str]:
 
 class AiosWindowApp(Gtk.Application):
     def __init__(self, mode: str, start_full: bool) -> None:
-        app_id = {"settings": "org.aios.settings", "files": "org.aios.files", "docs": "org.aios.docs", "tasks": "org.aios.tasks", "inbox": "org.aios.inbox"}.get(mode, "org.aios.hud")
+        app_id = {"settings": "org.aios.settings", "files": "org.aios.files", "docs": "org.aios.docs", "tasks": "org.aios.tasks", "inbox": "org.aios.inbox", "store": "org.aios.store"}.get(mode, "org.aios.hud")
         super().__init__(application_id=app_id, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.mode = mode
         self.start_full = start_full
@@ -153,6 +159,9 @@ class AiosWindowApp(Gtk.Application):
         if self.mode == "inbox":
             base = "http://127.0.0.1:7777/inbox"
             return f"{base}?view={urllib.parse.quote(self.param)}" if self.param else base
+        if self.mode == "store":
+            base = "http://127.0.0.1:7777/store"
+            return f"{base}?q={urllib.parse.quote(self.param)}" if self.param else base
         base = "http://127.0.0.1:7777/"
         if self.param:
             base += f"?view={urllib.parse.quote(self.param)}"
@@ -165,6 +174,7 @@ class AiosWindowApp(Gtk.Application):
             "docs": ("win_docs", "Savia Docs"),
             "tasks": ("win_tasks", "Gerenciador de Tarefas"),
             "inbox": ("win_inbox", "Inbox & Contatos"),
+            "store": ("win_store", "Loja de Apps"),
         }
         k, d = key_map.get(self.mode, ("win_chat", "Savia"))
         return _t(k, d)
@@ -237,7 +247,7 @@ class AiosWindowApp(Gtk.Application):
             title = self._mode_title()
             win = Gtk.ApplicationWindow(application=self, title=title)
             win.set_decorated(False)
-            sizes = {"settings": (960, 660), "files": (980, 620), "docs": (1080, 700), "tasks": (980, 650), "inbox": (1020, 680), "chat": (940, 620)}
+            sizes = {"settings": (960, 660), "files": (980, 620), "docs": (1080, 700), "tasks": (980, 650), "inbox": (1020, 680), "store": (1040, 680), "chat": (940, 620)}
             win.set_default_size(*sizes.get(self.mode, (940, 620)))
 
             handle = Gtk.WindowHandle()
@@ -295,6 +305,10 @@ class AiosWindowApp(Gtk.Application):
             if self.start_full:
                 win.maximize()
         win.present()
+        if savia_apps is not None:
+            aid = self.get_application_id()
+            GLib.idle_add(lambda: (savia_apps.focus_window(aid), False)[1])
+            GLib.timeout_add(180, lambda: (savia_apps.focus_window(aid), False)[1])
 
 
 if __name__ == "__main__":
@@ -309,6 +323,8 @@ if __name__ == "__main__":
         mode = "tasks"
     elif any(a == "--inbox" or a.startswith("--inbox=") for a in sys.argv[1:]):
         mode = "inbox"
+    elif any(a == "--store" or a.startswith("--store=") for a in sys.argv[1:]):
+        mode = "store"
     start_full = "--fullscreen" in sys.argv[1:]
     app = AiosWindowApp(mode=mode, start_full=start_full)
     raise SystemExit(app.run(sys.argv))

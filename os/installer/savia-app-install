@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# SaviaOS Native App Store Installer Helper (zero nginx, zero npx).
+# Whitelisted via /etc/sudoers.d/saviaos-store for 1-click GUI installs.
+set -euo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+CMD="${1:-}"
+shift || true
+
+validate_pkg() {
+  local p="$1"
+  if [[ ! "$p" =~ ^[a-z0-9][a-z0-9+.-]{1,63}$ ]]; then
+    echo "ERRO: nome de pacote inválido: $p" >&2
+    exit 2
+  fi
+}
+
+refresh_apt_if_stale() {
+  local stamp="/var/lib/apt/periodic/update-success-stamp"
+  local lists="/var/lib/apt/lists"
+  local now
+  now="$(date +%s)"
+  local last=0
+  if [[ -f "$stamp" ]]; then
+    last="$(stat -c %Y "$stamp" 2>/dev/null || echo 0)"
+  elif [[ -d "$lists" ]]; then
+    last="$(stat -c %Y "$lists" 2>/dev/null || echo 0)"
+  fi
+  if (( now - last > 3600 )); then
+    echo "[savia-store] Atualizando índice APT..."
+    apt-get update -qq
+  fi
+}
+
+refresh_desktop_icons() {
+  echo "[savia-store] Atualizando ícones originais e menu de aplicativos..."
+  update-desktop-database -q /usr/share/applications 2>/dev/null || true
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -f /usr/share/icons/hicolor 2>/dev/null || true
+  fi
+}
+
+ARCH="$(dpkg --print-architecture)"
+
+case "$CMD" in
+  apt-install)
+    if [[ $# -lt 1 ]]; then
+      echo "Uso: savia-app-install apt-install <pkg> [pkg...]" >&2
+      exit 2
+    fi
+    for p in "$@"; do validate_pkg "$p"; done
+    refresh_apt_if_stale
+    echo "[savia-store] Instalando via APT ($*)"
+    apt-get install -y --no-install-recommends "$@"
+    refresh_desktop_icons
+    echo "[savia-store] DONE"
+    ;;
+
+  apt-remove)
+    if [[ $# -lt 1 ]]; then
+      echo "Uso: savia-app-install apt-remove <pkg> [pkg...]" >&2
+      exit 2
+    fi
+    for p in "$@"; do validate_pkg "$p"; done
+    echo "[savia-store] Removendo via APT ($*)"
+    apt-get remove -y "$@"
+    refresh_desktop_icons
+    echo "[savia-store] DONE"
+    ;;
+
+  install-vscode)
+    VS_OS="linux-deb-x64"
+    [[ "$ARCH" == "arm64" ]] && VS_OS="linux-deb-arm64"
+    TMP_DEB="/tmp/savia-vscode-${ARCH}.deb"
+    echo "[savia-store] Baixando Visual Studio Code oficial (${ARCH})..."
+    curl -fL "https://code.visualstudio.com/sha/download?build=stable&os=${VS_OS}" -o "$TMP_DEB"
+    refresh_apt_if_stale
+    echo "[savia-store] Instalando pacote oficial VS Code..."
+    apt-get install -y "$TMP_DEB"
+    rm -f "$TMP_DEB"
+    refresh_desktop_icons
+    echo "[savia-store] DONE"
+    ;;
+
+  install-obsidian)
+    TMP_DEB="/tmp/savia-obsidian-${ARCH}.deb"
+    echo "[savia-store] Buscando última release oficial do Obsidian (${ARCH})..."
+    URL="$(python3 - "$ARCH" <<'PY'
+import json, sys, urllib.request
+arch = sys.argv[1]
+req = urllib.request.Request(
+    "https://api.github.com/repos/obsidianmd/obsidian-releases/releases/latest",
+    headers={"User-Agent": "SaviaOS-Store/0.2"},
+)
+with urllib.request.urlopen(req, timeout=15) as r:
+    rel = json.loads(r.read().decode("utf-8"))
+for a in rel.get("assets", []):
+    nm = (a.get("name") or "").lower()
+    if nm.endswith(".deb") and (arch in nm or (arch == "amd64" and "arm64" not in nm)):
+        print(a["browser_download_url"])
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+)"
+    if [[ -z "$URL" ]]; then
+      echo "ERRO: não encontrei pacote .deb do Obsidian para ${ARCH}" >&2
+      exit 1
+    fi
+    echo "[savia-store] Baixando ${URL}..."
+    curl -fL "$URL" -o "$TMP_DEB"
+    refresh_apt_if_stale
+    apt-get install -y "$TMP_DEB"
+    rm -f "$TMP_DEB"
+    refresh_desktop_icons
+    echo "[savia-store] DONE"
+    ;;
+
+  install-tailscale)
+    echo "[savia-store] Instalando Tailscale oficial..."
+    curl -fsSL https://tailscale.com/install.sh | sh
+    echo "[savia-store] DONE"
+    ;;
+
+  *)
+    echo "Comando inválido: $CMD" >&2
+    exit 2
+    ;;
+esac

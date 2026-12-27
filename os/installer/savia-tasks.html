@@ -445,7 +445,7 @@
             ${wins.map(w => `
               <div class="win-row" data-swipe="${w.is_self ? '0' : '1'}" data-appid="${esc(w.app_id)}" data-title="${esc(w.title)}">
                 <div class="win-left">
-                  <img class="win-ic" src="/icons/${esc(w.icon)}" alt="" />
+                  <img class="win-ic" src="${esc(w.icon_url || ('/icons/' + w.icon))}" alt="" />
                   <div style="min-width:0;">
                     <div class="win-title">${esc(w.title || w.app_id)} ${w.is_self ? '<span class="pill sys">Esta janela</span>' : ''}</div>
                     <div class="win-sub">${esc(w.app_id)}</div>

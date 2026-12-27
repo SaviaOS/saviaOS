@@ -298,6 +298,11 @@ def apply_update(force: bool = False, reload_ui_server: bool = False) -> dict:
                 symlink = Path("/usr/local/bin/savia")
                 symlink.unlink(missing_ok=True)
                 symlink.symlink_to("/usr/local/bin/saviaos")
+            if Path("/usr/local/bin/savia-app-install").exists():
+                sudo_store = Path("/etc/sudoers.d/saviaos-store")
+                if not sudo_store.exists():
+                    sudo_store.write_text("# Permite instalar e remover apps pela Mini Loja nativa\n%sudo ALL=(root) NOPASSWD: /usr/local/bin/savia-app-install\n", encoding="utf-8")
+                    os.chmod(sudo_store, 0o440)
 
         # Instala ativos de UI, ícones, wallpapers e catálogo
         share_src = extract_dir / "share" / "saviaos"

@@ -96,6 +96,7 @@ install -m 0755 "${PAYLOAD}/savia-dock" /usr/local/bin/savia-dock
 install -m 0755 "${PAYLOAD}/savia-theme" /usr/local/bin/savia-theme
 install -m 0755 "${PAYLOAD}/savia-launchpad" /usr/local/bin/savia-launchpad
 install -m 0755 "${PAYLOAD}/savia-update" /usr/local/bin/savia-update
+[ -f "${PAYLOAD}/savia-app-install" ] && install -m 0755 "${PAYLOAD}/savia-app-install" /usr/local/bin/savia-app-install || true
 [ -f "${PAYLOAD}/savia-notifyd" ] && install -m 0755 "${PAYLOAD}/savia-notifyd" /usr/local/bin/savia-notifyd || true
 if [[ -f "${PAYLOAD}/VERSION" ]]; then
   install -m 0644 "${PAYLOAD}/VERSION" /etc/saviaos-version
@@ -118,8 +119,14 @@ cat > /etc/sudoers.d/saviaos-updater <<'EOF'
 EOF
 chmod 0440 /etc/sudoers.d/saviaos-updater
 
+cat > /etc/sudoers.d/saviaos-store <<'EOF'
+# Permite instalar e remover apps pela Mini Loja nativa sem exigir senha interativa
+%sudo ALL=(root) NOPASSWD: /usr/local/bin/savia-app-install
+EOF
+chmod 0440 /etc/sudoers.d/saviaos-store
+
 install -m 0755 "${PAYLOAD}/savia-ui-server.py" /usr/local/share/saviaos/savia-ui-server.py
-for mod in savia_orchestrator.py savia_mcp.py savia_i18n.py savia_inbox.py; do
+for mod in savia_orchestrator.py savia_mcp.py savia_i18n.py savia_inbox.py savia_apps.py savia_store.py; do
   [ -f "${PAYLOAD}/${mod}" ] && install -m 0644 "${PAYLOAD}/${mod}" "/usr/local/share/saviaos/${mod}" || true
 done
 install -m 0644 "${PAYLOAD}/savia-shell.html" /usr/local/share/saviaos/index.html
@@ -128,6 +135,7 @@ install -m 0644 "${PAYLOAD}/savia-files.html" /usr/local/share/saviaos/files.htm
 install -m 0644 "${PAYLOAD}/savia-docs.html" /usr/local/share/saviaos/docs.html
 [ -f "${PAYLOAD}/savia-tasks.html" ] && install -m 0644 "${PAYLOAD}/savia-tasks.html" /usr/local/share/saviaos/tasks.html || true
 [ -f "${PAYLOAD}/savia-inbox.html" ] && install -m 0644 "${PAYLOAD}/savia-inbox.html" /usr/local/share/saviaos/inbox.html || true
+[ -f "${PAYLOAD}/savia-store.html" ] && install -m 0644 "${PAYLOAD}/savia-store.html" /usr/local/share/saviaos/store.html || true
 install -m 0644 "${PAYLOAD}/models-catalog.json" /usr/local/share/saviaos/models-catalog.json
 install -m 0644 "${PAYLOAD}/catalog/models.json" /usr/local/share/saviaos/catalog/models.json
 

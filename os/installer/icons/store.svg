@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000">
+  <defs>
+    <linearGradient id="store_bg" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="58%" stop-color="#FDF6F3"/>
+      <stop offset="100%" stop-color="#F7E5DC"/>
+    </linearGradient>
+    <filter id="store_sh" x="-20%" y="-18%" width="140%" height="145%">
+      <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#22100A" flood-opacity="0.22"/>
+      <feDropShadow dx="0" dy="5" stdDeviation="8" flood-color="#22100A" flood-opacity="0.12"/>
+    </filter>
+    <linearGradient id="store_bag" x1="18%" y1="12%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#F4A158"/>
+      <stop offset="48%" stop-color="#E55935"/>
+      <stop offset="100%" stop-color="#B83B1B"/>
+    </linearGradient>
+  </defs>
+  <path d="M 262.40 60.00 L 737.60 60.00 C 865.90 60.00, 932.00 126.10, 932.00 254.40 L 932.00 729.60 C 932.00 857.90, 865.90 924.00, 737.60 924.00 L 262.40 924.00 C 134.10 924.00, 68.00 857.90, 68.00 729.60 L 68.00 254.40 C 68.00 126.10, 134.10 60.00, 262.40 60.00 Z" fill="url(#store_bg)" stroke="#EED6CA" stroke-width="6" filter="url(#store_sh)"/>
+  <!-- Bag handle -->
+  <path d="M 380 350 C 380 240, 620 240, 620 350" fill="none" stroke="url(#store_bag)" stroke-width="52" stroke-linecap="round"/>
+  <!-- Shopping bag body -->
+  <path d="M 272 340 L 728 340 C 756 340, 776 362, 772 390 L 738 710 C 734 748, 702 776, 664 776 L 336 776 C 298 776, 266 748, 262 710 L 228 390 C 224 362, 244 340, 272 340 Z" fill="url(#store_bag)"/>
+  <!-- Download / Spark arrow inside bag -->
+  <path d="M 500 450 L 500 638 M 425 568 L 500 644 L 575 568" fill="none" stroke="#FFFFFF" stroke-width="50" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

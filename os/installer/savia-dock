@@ -19,6 +19,10 @@ try:
     import savia_i18n
 except Exception:
     savia_i18n = None
+try:
+    import savia_apps
+except Exception:
+    savia_apps = None
 
 
 def _t(key: str, default: str = "", **kwargs) -> str:
@@ -143,7 +147,10 @@ menu separator, separator { background-color: #e4e4e7; margin: 4px 8px; min-heig
 """
 
 
-def run_bg(cmd: list) -> None:
+def run_bg(cmd: list, app_id: str = "", force_new: bool = False) -> None:
+    if savia_apps is not None:
+        savia_apps.focus_or_launch(cmd, app_id=app_id, force_new=force_new)
+        return
     env = os.environ.copy()
     env["MOZ_ENABLE_WAYLAND"] = "1"
     env["LIBGL_ALWAYS_SOFTWARE"] = "1"
@@ -151,6 +158,8 @@ def run_bg(cmd: list) -> None:
 
 
 def wlr_list() -> list:
+    if savia_apps is not None:
+        return savia_apps.wlr_list()
     try:
         out = subprocess.check_output(["wlrctl", "toplevel", "list"], text=True, timeout=1.5)
         items = []
@@ -164,12 +173,18 @@ def wlr_list() -> list:
 
 
 def wlr_action(action: str, app_id: str, title: str = "") -> bool:
+    if action == "focus" and savia_apps is not None:
+        return savia_apps.focus_window(app_id, title)
     try:
         sel = [f"app_id:{app_id}"]
         if title:
             sel.append(f"title:{title}")
+        if action == "focus":
+            subprocess.run(["wlrctl", "toplevel", "unminimize", *sel], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
         res = subprocess.run(["wlrctl", "toplevel", action, *sel], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
         if res.returncode != 0 and title:
+            if action == "focus":
+                subprocess.run(["wlrctl", "toplevel", "unminimize", f"app_id:{app_id}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
             res = subprocess.run(["wlrctl", "toplevel", action, f"app_id:{app_id}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
         return res.returncode == 0
     except Exception:
@@ -202,10 +217,19 @@ def load_menu_icon(name: str, size: int = 15, tone: str = "default") -> Gtk.Imag
 
 def load_icon(svg_name: str, theme_fallback: str, size: int = 44) -> Gtk.Image:
     if svg_name:
-        svg_path = ICON_DIR / svg_name
+        svg_path = Path(svg_name) if os.path.isabs(svg_name) else (ICON_DIR / svg_name)
         if svg_path.exists():
             try:
                 pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(svg_path), size, size, True)
+                return Gtk.Image.new_from_pixbuf(pix)
+            except Exception:
+                pass
+    # Prefer original vendor icon file resolved from .desktop / hicolor / flatpak / pixmaps!
+    if savia_apps is not None and theme_fallback:
+        orig_path = savia_apps.resolve_original_icon_path(theme_fallback)
+        if orig_path and os.path.exists(orig_path):
+            try:
+                pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(orig_path, size, size, True)
                 return Gtk.Image.new_from_pixbuf(pix)
             except Exception:
                 pass
@@ -217,12 +241,17 @@ def load_icon(svg_name: str, theme_fallback: str, size: int = 44) -> Gtk.Image:
 
 
 def icon_for_app_id(app_id: str) -> str:
+    if savia_apps is not None:
+        resolved = savia_apps.resolve_original_icon_path(app_id)
+        if resolved:
+            return resolved
     return {
         "org.aios.hud": "savia.svg",
         "org.aios.settings": "settings.svg",
         "org.aios.files": "files.svg",
         "org.aios.docs": "savia-docs.svg",
         "org.aios.tasks": "tasks.svg",
+        "org.aios.store": "store.svg",
         "pcmanfm": "files.svg",
         "chromium": "browser.svg",
         "chromium-browser": "browser.svg",
@@ -666,6 +695,15 @@ class AiosDock(Gtk.Window):
                 ],
             },
             {
+                "app_id": "org.aios.store", "label_key": "win_store", "label": "Loja de Apps", "svg": "store.svg", "icon": "system-software-install",
+                "launch": ["/usr/local/bin/savia-hud", "--store"],
+                "menu": lambda: [
+                    (_t("open_store", "Abrir Loja de Apps"), lambda: run_bg(["/usr/local/bin/savia-hud", "--store"], app_id="org.aios.store"), "apps", "accent"),
+                    (_t("minimize", "Minimizar"), lambda: wlr_action("minimize", "org.aios.store"), "minimize", "default"),
+                    (_t("close", "Fechar"), lambda: wlr_action("close", "org.aios.store"), "close", "danger"),
+                ],
+            },
+            {
                 "app_id": "org.aios.settings", "label_key": "win_settings", "label": "Ajustes", "svg": "settings.svg", "icon": "preferences-system",
                 "launch": ["/usr/local/bin/savia-hud", "--settings"],
                 "menu": lambda: [
@@ -679,6 +717,17 @@ class AiosDock(Gtk.Window):
             if idx == 1:
                 self.dock_box.pack_start(self._sep(), False, False, 0)
             self._add_pinned_button(app)
+
+        # Apps abertos dinamicamente (qualquer programa instalado/baixado aparece aqui com seu ícone original!)
+        self.running_sep = self._sep()
+        self.running_sep.set_no_show_all(True)
+        self.running_sep.hide()
+        self.dock_box.pack_start(self.running_sep, False, False, 0)
+
+        self.running_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        self.dock_box.pack_start(self.running_box, False, False, 0)
+        self._running_order: list[str] = []
+        self._pinned_ids = {a["app_id"] for a in self.apps if a.get("app_id")}
 
         # Separador direito estilo macOS (alca arrastavel para redimensionar Dock!) -> Stack + Lixeira
         self.dock_box.pack_start(self._resize_handle(), False, False, 0)
@@ -812,6 +861,7 @@ class AiosDock(Gtk.Window):
         self.icon_size = clamped
         for btn, app in self.pinned_slots:
             self._set_btn_icon(btn, app["svg"], app["icon"])
+        self._running_order = []  # force rebuild of dynamic running icons at new size
         self._set_btn_icon(self.stack_btn, "stack.svg", "folder-documents")
         is_full = trash_count() > 0
         self.trash_full_state = is_full
@@ -925,7 +975,7 @@ class AiosDock(Gtk.Window):
             if app_id and any(a == app_id for a, _ in wlr_list()):
                 wlr_action("focus", app_id)
                 return True
-            run_bg(app["launch"])
+            run_bg(app["launch"], app_id=app_id or "")
             return True
         return False
 
@@ -991,12 +1041,62 @@ class AiosDock(Gtk.Window):
             return True
         return False
 
+    def _on_running_click(self, _w, event, app_id: str, title: str) -> bool:
+        if event.button == 1:
+            wlr_action("focus", app_id, title)
+            return True
+        if event.button == 3:
+            self._popup_menu(event, [
+                (_t("focus_window", "Trazer para frente"), lambda: wlr_action("focus", app_id, title), "window", "accent"),
+                (_t("minimize", "Minimizar"), lambda: wlr_action("minimize", app_id, title), "minimize", "default"),
+                (_t("maximize", "Maximizar"), lambda: wlr_action("maximize", app_id, title), "maximize", "default"),
+                None,
+                (_t("close", "Fechar"), lambda: wlr_action("close", app_id, title), "close", "danger"),
+            ])
+            return True
+        return False
+
     def _refresh(self) -> bool:
         windows = wlr_list()
         running_ids = {a for a, _ in windows}
         for app_id, dot in self.dots.items():
             ctx = dot.get_style_context()
             ctx.add_class("dot-active") if app_id in running_ids else ctx.remove_class("dot-active")
+
+        # Atualiza seção dinâmica de apps abertos (com ícones originais reais!)
+        unpinned_seen: dict[str, str] = {}
+        for aid, title in windows:
+            if aid and aid not in self._pinned_ids and aid not in unpinned_seen:
+                unpinned_seen[aid] = title
+        new_order = list(unpinned_seen.keys())
+        if new_order != self._running_order:
+            self._running_order = new_order
+            for ch in self.running_box.get_children():
+                self.running_box.remove(ch)
+            if new_order:
+                self.running_sep.show()
+                for aid in new_order:
+                    title = unpinned_seen[aid]
+                    item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+                    item.set_halign(Gtk.Align.CENTER)
+                    btn = Gtk.Button()
+                    btn.get_style_context().add_class("dock-btn")
+                    entry = savia_apps.find_desktop_for_app_id(aid) if savia_apps else None
+                    tip = (entry["name"] if entry else (title or aid))
+                    btn.set_tooltip_text(tip)
+                    btn.add(load_icon(icon_for_app_id(aid), aid, self.icon_size))
+                    btn.connect("button-press-event", self._on_running_click, aid, title)
+                    dot = Gtk.Box()
+                    dot.set_halign(Gtk.Align.CENTER)
+                    dot.get_style_context().add_class("dot")
+                    dot.get_style_context().add_class("dot-active")
+                    item.pack_start(btn, False, False, 0)
+                    item.pack_start(dot, False, False, 0)
+                    self.running_box.pack_start(item, False, False, 0)
+                self.running_box.show_all()
+            else:
+                self.running_sep.hide()
+            self.resize(1, 1)
 
         ctx_s = self.stack_dot.get_style_context()
         ctx_s.add_class("dot-active") if windows else ctx_s.remove_class("dot-active")

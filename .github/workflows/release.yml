@@ -82,11 +82,11 @@ jobs:
           STAGE="$(mktemp -d)"
           mkdir -p "$STAGE/bin" "$STAGE/share/saviaos/icons/menu" "$STAGE/share/saviaos/icons/mcp" "$STAGE/share/saviaos/catalog" "$STAGE/applications" "$STAGE/systemd" dist
           cp target/release/saviaos "$STAGE/bin/saviaos"
-          for f in savia-hud savia-topbar savia-dock savia-theme savia-launchpad savia-update savia-notifyd; do
+          for f in savia-hud savia-topbar savia-dock savia-theme savia-launchpad savia-update savia-notifyd savia-app-install; do
             cp "os/installer/${f}" "$STAGE/bin/${f}"
             chmod 0755 "$STAGE/bin/${f}"
           done
-          for m in savia-ui-server.py savia_orchestrator.py savia_mcp.py savia_i18n.py savia_inbox.py; do
+          for m in savia-ui-server.py savia_orchestrator.py savia_mcp.py savia_i18n.py savia_inbox.py savia_apps.py savia_store.py; do
             cp "os/installer/${m}" "$STAGE/share/saviaos/${m}"
           done
           cp os/installer/savia-shell.html "$STAGE/share/saviaos/index.html"
@@ -95,6 +95,7 @@ jobs:
           cp os/installer/savia-docs.html "$STAGE/share/saviaos/docs.html"
           cp os/installer/savia-tasks.html "$STAGE/share/saviaos/tasks.html"
           cp os/installer/savia-inbox.html "$STAGE/share/saviaos/inbox.html"
+          cp os/installer/savia-store.html "$STAGE/share/saviaos/store.html"
           cp os/installer/models-catalog.json "$STAGE/share/saviaos/models-catalog.json"
           cp catalog/models.json "$STAGE/share/saviaos/catalog/models.json"
           cp os/installer/icons/*.svg "$STAGE/share/saviaos/icons/"

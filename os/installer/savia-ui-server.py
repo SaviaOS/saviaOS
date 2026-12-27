@@ -53,6 +53,14 @@ import savia_mcp
 import savia_i18n
 import savia_inbox
 import savia_orchestrator
+try:
+    import savia_apps
+except Exception:
+    savia_apps = None
+try:
+    import savia_store
+except Exception:
+    savia_store = None
 
 WEB_ROOT = os.environ.get("SAVIAOS_WEB_ROOT", "/usr/local/share/saviaos")
 SAVIAOS_BIN = os.environ.get("SAVIAOS_BIN", "/usr/local/bin/saviaos")
@@ -1271,30 +1279,45 @@ def wayland_env() -> dict:
 
 def launch_desktop_app(app: str, arg: str = "") -> bool:
     env = wayland_env()
+    target_aid = ""
     if app == "settings":
         cmd = ["/usr/local/bin/savia-hud", f"--settings={arg}" if arg else "--settings"]
+        target_aid = "org.aios.settings"
     elif app == "files":
         loc_map = {"": "documentos", "documentos": "documentos", "downloads": "downloads", "home": "home", "trash": "trash", "lixeira": "trash", "recent": "recent", "recentes": "recent"}
         loc = loc_map.get(arg.lower().strip(), arg.strip() or "documentos")
         cmd = ["/usr/local/bin/savia-hud", f"--files={loc}"]
+        target_aid = "org.aios.files"
     elif app == "docs":
         cmd = ["/usr/local/bin/savia-hud", f"--docs={arg}" if arg else "--docs"]
+        target_aid = "org.aios.docs"
+    elif app == "store":
+        cmd = ["/usr/local/bin/savia-hud", f"--store={arg}" if arg else "--store"]
+        target_aid = "org.aios.store"
     elif app == "google-docs":
         cmd = ["chromium", "--app=https://docs.google.com/document/u/0/", "--class=GoogleDocs"]
+        target_aid = "GoogleDocs"
     elif app == "google-sheets":
         cmd = ["chromium", "--app=https://docs.google.com/spreadsheets/u/0/", "--class=GoogleSheets"]
+        target_aid = "GoogleSheets"
     elif app == "browser":
         cmd = ["chromium", "--new-window", arg] if arg else ["chromium", "--new-window"]
+        target_aid = "chromium"
     else:
         cmds = {
-            "terminal": ["foot"],
-            "cli": ["foot", "-T", "AIOS CLI", "-e", SAVIAOS_BIN],
-            "launcher": ["/usr/local/bin/savia-launchpad"],
-            "artcraft": ["/usr/bin/artcraft-launcher"],
+            "terminal": (["foot"], "foot"),
+            "cli": (["foot", "-T", "AIOS CLI", "-e", SAVIAOS_BIN], "foot"),
+            "launcher": (["/usr/local/bin/savia-launchpad"], ""),
+            "artcraft": (["/usr/bin/artcraft-launcher"], "ai.storyteller.artcraft-launcher"),
         }
         if app not in cmds:
             return False
-        cmd = cmds[app]
+        cmd, target_aid = cmds[app]
+    if savia_apps is not None:
+        # For savia-hud with explicit arg or browser with URL, launch so command_line updates URL, watcher still raises to front!
+        force_new = bool(arg) or app in ("terminal", "cli", "launcher")
+        savia_apps.focus_or_launch(cmd, app_id=target_aid, env=env, force_new=force_new)
+        return True
     subprocess.Popen(cmd, env=env, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return True
 
@@ -2366,6 +2389,7 @@ def get_tasks_snapshot() -> dict:
                     "app_id": aid,
                     "title": title,
                     "icon": _TASKS_ICON_MAP.get(aid, "apps.svg"),
+                    "icon_url": f"/api/apps/icon?name={urllib.parse.quote(aid)}",
                     "is_self": aid == "org.aios.tasks",
                 })
     except Exception:
@@ -2474,11 +2498,17 @@ def task_window_action(action: str, app_id: str = "", title: str = "", exclude_t
 
     if action not in ("focus", "minimize", "maximize", "close") or not app_id:
         return {"ok": False, "error": "Ação ou app_id inválido."}
+    if action == "focus" and savia_apps is not None:
+        return {"ok": savia_apps.focus_window(app_id, title, env=env)}
     sel = [f"app_id:{app_id}"]
     if title:
         sel.append(f"title:{title}")
+    if action == "focus":
+        subprocess.run(["wlrctl", "toplevel", "unminimize", *sel], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
     r = subprocess.run(["wlrctl", "toplevel", action, *sel], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
     if r.returncode != 0 and title:
+        if action == "focus":
+            subprocess.run(["wlrctl", "toplevel", "unminimize", f"app_id:{app_id}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
         r = subprocess.run(["wlrctl", "toplevel", action, f"app_id:{app_id}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
     return {"ok": r.returncode == 0}
 
@@ -5463,6 +5493,37 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/inbox":
             self._send_html_file("inbox.html")
             return
+        if path == "/store":
+            self._send_html_file("store.html")
+            return
+        if path == "/api/apps/icon":
+            name = (qs.get("name") or [""])[0].strip()
+            resolved = savia_apps.resolve_original_icon_path(name) if (savia_apps and name) else ""
+            if not resolved:
+                fallback = os.path.join(WEB_ROOT, "icons", "apps.svg")
+                if os.path.isfile(fallback):
+                    resolved = fallback
+            if resolved and os.path.isfile(resolved):
+                ext = Path(resolved).suffix.lower()
+                ctype = "image/svg+xml" if ext == ".svg" else ("image/png" if ext == ".png" else "application/octet-stream")
+                with open(resolved, "rb") as fh:
+                    self._send(200, fh.read(), ctype)
+                return
+            self._send(404, b"not found", "text/plain")
+            return
+        if path == "/api/store/catalog":
+            self._json(200, savia_store.get_catalog_view() if savia_store else {"ok": False, "error": "savia_store indisponível"})
+            return
+        if path == "/api/store/installed":
+            self._json(200, savia_store.get_installed_desktop_apps() if savia_store else {"ok": False, "items": []})
+            return
+        if path == "/api/store/apt-search":
+            q = (qs.get("q") or [""])[0]
+            self._json(200, savia_store.search_apt_packages(q) if savia_store else {"ok": False, "items": []})
+            return
+        if path == "/api/store/jobs":
+            self._json(200, {"ok": True, "jobs": savia_store.list_jobs() if savia_store else []})
+            return
         if path == "/api/inbox":
             self._json(200, savia_inbox.get_inbox_state())
             return
@@ -6701,6 +6762,26 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200 if res.get("ok") else 400, res)
             return
 
+        if path in ("/api/store/install", "/api/store/remove"):
+            if not savia_store:
+                self._json(503, {"ok": False, "error": "savia_store indisponível"})
+                return
+            act = "install" if path.endswith("/install") else "remove"
+            res = savia_store.start_store_action(act, str(data.get("id") or "").strip())
+            self._json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/store/launch":
+            if not savia_store:
+                self._json(503, {"ok": False, "error": "savia_store indisponível"})
+                return
+            res = savia_store.launch_store_app(
+                app_id=str(data.get("app_id") or "").strip(),
+                desktop_id=str(data.get("desktop_id") or "").strip(),
+            )
+            self._json(200 if res.get("ok") else 400, res)
+            return
+
         if path == "/api/tasks/kill":
             try:
                 pid = int(data.get("pid", 0))
@@ -6736,18 +6817,22 @@ class Handler(BaseHTTPRequestHandler):
                 savia_doc_exts = {".md", ".txt", ".csv", ".tsv", ".json", ".py", ".sh", ".rs", ".js", ".ts", ".yaml", ".yml", ".toml", ".xml", ".css", ".sql", ".log", ".conf", ".ini", ".docx", ".odt"}
                 chrom = find_bin("chromium") or find_bin("google-chrome")
                 if p.is_file() and ext in savia_doc_exts:
-                    subprocess.Popen(["/usr/local/bin/savia-hud", f"--docs={p}"], env=wayland_env(), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    cmd_open, aid_open = ["/usr/local/bin/savia-hud", f"--docs={p}"], "org.aios.docs"
                 elif p.is_file() and ext == ".pdf":
                     if find_bin("evince"):
-                        subprocess.Popen(["evince", str(p)], env=wayland_env(), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        cmd_open, aid_open = ["evince", str(p)], "org.gnome.Evince"
                     elif chrom:
-                        subprocess.Popen([chrom, "--new-window", f"file://{p}"], env=wayland_env(), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        cmd_open, aid_open = [chrom, "--new-window", f"file://{p}"], "chromium"
                     else:
-                        subprocess.Popen(["xdg-open", str(p)], env=wayland_env(), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        cmd_open, aid_open = ["xdg-open", str(p)], ""
                 elif p.is_file() and ext in (".html", ".htm") and chrom:
-                    subprocess.Popen([chrom, "--new-window", f"file://{p}"], env=wayland_env(), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    cmd_open, aid_open = [chrom, "--new-window", f"file://{p}"], "chromium"
                 else:
-                    subprocess.Popen(["xdg-open", str(p)], env=wayland_env(), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    cmd_open, aid_open = ["xdg-open", str(p)], ""
+                if savia_apps is not None:
+                    savia_apps.focus_or_launch(cmd_open, app_id=aid_open, env=wayland_env(), force_new=True)
+                else:
+                    subprocess.Popen(cmd_open, env=wayland_env(), start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self._json(200, {"ok": True})
                 return
             self._json(404, {"ok": False, "error": "Arquivo não encontrado."})

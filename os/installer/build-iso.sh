@@ -123,13 +123,13 @@ cat "${WORK}/preseed.cpio.gz" >> "${WORK}/cli-initrd.gz"
 # Payload completo Savia 0.1
 cp "$SAVIAOS_BIN" "${WORK}/savia-payload/saviaos"
 chmod 0755 "${WORK}/savia-payload/saviaos"
-for f in install-savia.sh savia-hud savia-topbar savia-dock savia-theme savia-launchpad savia-update savia-notifyd savia-ui-server.py; do
+for f in install-savia.sh savia-hud savia-topbar savia-dock savia-theme savia-launchpad savia-update savia-notifyd savia-app-install savia-ui-server.py; do
   cp "${REPO_DIR}/os/installer/${f}" "${WORK}/savia-payload/${f}"
   chmod 0755 "${WORK}/savia-payload/${f}"
 done
 printf '%s\n' "${SAVIAOS_VERSION}" > "${WORK}/savia-payload/VERSION"
 cp "${REPO_DIR}/os/systemd/saviaos-updater.service" "${REPO_DIR}/os/systemd/saviaos-updater.timer" "${REPO_DIR}/os/systemd/savia-ui-server.service" "${WORK}/savia-payload/systemd/"
-for f in savia_orchestrator.py savia_mcp.py savia_i18n.py savia_inbox.py savia-shell.html savia-settings.html savia-files.html savia-docs.html savia-tasks.html savia-inbox.html models-catalog.json waybar-topbar.jsonc waybar-topbar.css fuzzel.ini; do
+for f in savia_orchestrator.py savia_mcp.py savia_i18n.py savia_inbox.py savia_apps.py savia_store.py savia-shell.html savia-settings.html savia-files.html savia-docs.html savia-tasks.html savia-inbox.html savia-store.html models-catalog.json waybar-topbar.jsonc waybar-topbar.css fuzzel.ini; do
   cp "${REPO_DIR}/os/installer/${f}" "${WORK}/savia-payload/${f}"
 done
 cp "${REPO_DIR}/catalog/models.json" "${WORK}/savia-payload/catalog/models.json"
