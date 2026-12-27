@@ -15,7 +15,8 @@ RestartSec=2
 TimeoutStopSec=5
 Nice=5
 UMask=0077
-NoNewPrivileges=yes
+# Allow narrowly allowlisted /etc/sudoers.d/ helpers (savia-update, savia-app-install) from GUI
+NoNewPrivileges=no
 StandardOutput=journal
 StandardError=journal
 
