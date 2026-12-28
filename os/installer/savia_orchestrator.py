@@ -111,6 +111,18 @@ def pop_public_steps(chat_id: str) -> list[dict[str, Any]]:
     return steps
 
 
+def cancel_steps(chat_id: str) -> None:
+    if not chat_id:
+        return
+    with _TRACE_LOCK:
+        for st in AGENT_TRACES.get(chat_id, []):
+            if st.get("status") == "running":
+                st["status"] = "error"
+                st["detail"] = "Cancelado pelo usuário"
+                st["ms"] = int((time.monotonic() - st["t0"]) * 1000)
+                _ORCH_STATS["active_workers"] = max(0, _ORCH_STATS["active_workers"] - 1)
+
+
 def _peer_is_strong(peer: dict[str, Any]) -> bool:
     if peer.get("gpu", {}).get("has_gpu"):
         return True
@@ -163,14 +175,25 @@ _MULTI_AGENT_RE = re.compile(
     r"\b(multi-?agente|subagentes?|em\s+paralelo|m[uú]ltiplos?\s+[aâ]ngulos?|enxame|swarm|orquestr[ea]|equipe\s+de\s+agentes)\b",
     re.I,
 )
+_PROJECT_PLAN_RE = re.compile(
+    r"\b(estrat[eé]gia\s+d[aeo]s?\s+etapas|plano\s+de\s+execu[cç][aã]o|plano\s+estrat[eé]gico|plano\s+t[eé]cnico|"
+    r"roadmap|blueprint|arquitetura\s+(?:completa|do\s+sistema|de\s+um|do\s+projeto)|"
+    r"projeto\s+(?:grande|completo|do\s+zero|saas|enterprise)|"
+    r"estrutur[ea]\s+(?:as\s+)?etapas|planej[ae]\s+.*etapas|divid[ae]\s+em\s+etapas|"
+    r"construir\s+um\s+(?:sistema|saas|app|plataforma|produto|erp|crm)|"
+    r"migra[cç][aã]o\s+(?:completa|de\s+arquitetura|de\s+banco|de\s+sistema))\b",
+    re.I,
+)
 _MCP_CUE_RE = re.compile(
     r"(leia\s+o\s+arquivo|abra\s+e\s+leia|liste\s+meus\s+documentos|meus\s+documentos|~/Documentos|status\s+da\s+malha|n[oó]s\s+da\s+mesh|status\s+dos\s+n[oó]s)",
     re.I,
 )
 
 
-def classify_orchestration_mode(msg: str, has_mcp_tools: bool = False) -> str:
+def classify_orchestration_mode(msg: str, has_mcp_tools: bool = False, force_mode: str = "") -> str:
     """Roteia a requisição para o pipeline especialista mais eficaz."""
+    if force_mode in ("project_plan", "multi_agent", "standard"):
+        return force_mode
     t = str(msg or "").strip()
     if len(t) >= 240 and _CONTRACT_DRAFT_RE.search(t):
         return "contract_draft"
@@ -178,6 +201,8 @@ def classify_orchestration_mode(msg: str, has_mcp_tools: bool = False) -> str:
         return "contract_review"
     if _MCP_CUE_RE.search(t):
         return "mcp_loop"
+    if len(t) >= 35 and _PROJECT_PLAN_RE.search(t):
+        return "project_plan"
     if len(t) >= 60 and _MULTI_AGENT_RE.search(t):
         return "multi_agent"
     if has_mcp_tools:
@@ -1075,3 +1100,193 @@ def run_parallel_multi_agent(
     if ok_s and text_s:
         return True, host_hooks["clean_output_deterministic"](text_s), f"{lbl_s} · multi-agente ({len(ok_parts)} subagentes)"
     return True, merged_ctx, f"{ok_parts[0][2]} · multi-agente"
+
+
+# -------------------- Antigravity-Style Project Strategy & Stages (.md Artifact) --------------------
+
+def _slugify_strategy(text: str) -> str:
+    import unicodedata
+    norm = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii").lower()
+    norm = re.sub(
+        r"^(?:monte|crie|faca|gere|elabore|planeje|estruture|quero|preciso\s+de)\s+(?:a|o|um|uma)?\s*"
+        r"(?:estrategia|plano(?:\s+de\s+execucao|\s+tecnico|\s+estrategico)?|roadmap|arquitetura|blueprint)?\s*"
+        r"(?:das?\s+etapas\s+)?(?:para|de|do|da)?\s*(?:construir|criar|desenvolver|fazer|implementar|migrar)?\s*(?:um|uma|o|a)?\s*",
+        "",
+        norm,
+    )
+    norm = re.sub(r"[^a-z0-9]+", "-", norm).strip("-")
+    return (norm[:40].strip("-") or "projeto")
+
+
+def _extract_strategy_steps(md_text: str) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for ln in str(md_text or "").splitlines():
+        s = ln.strip()
+        m_chk_b = re.match(r"^[-*]\s+\[([ xX])\]\s+\*\*([^*]{3,110})\*\*", s)
+        if m_chk_b:
+            clean_t = m_chk_b.group(2).strip().rstrip(":—- ")[:95]
+            if clean_t and clean_t.lower() not in seen:
+                seen.add(clean_t.lower())
+                steps.append({"index": len(steps) + 1, "title": clean_t, "done": m_chk_b.group(1).lower() == "x"})
+            continue
+        m_chk = re.match(r"^[-*]\s+\[([ xX])\]\s+([^:\n]{3,95})", s)
+        if m_chk:
+            clean_t = re.sub(r"\*+", "", m_chk.group(2)).strip().rstrip(":—- ")[:95]
+            if clean_t and clean_t.lower() not in seen:
+                seen.add(clean_t.lower())
+                steps.append({"index": len(steps) + 1, "title": clean_t, "done": m_chk.group(1).lower() == "x"})
+            continue
+        m_et = re.match(r"^(?:#{2,4}\s+|[-*]?\s*\d+[\.\)]\s+)(?:\*\*)?((?:Etapa|Fase|Step|Phase|Sprint)\s*\d+[^:\n]{0,75})(?:\*\*)?", s, re.I)
+        if m_et:
+            clean_t = re.sub(r"\*+", "", m_et.group(1)).strip().rstrip(":—- ")[:95]
+            if clean_t and clean_t.lower() not in seen:
+                seen.add(clean_t.lower())
+                steps.append({"index": len(steps) + 1, "title": clean_t, "done": False})
+    return steps[:10]
+
+
+def run_project_strategy_pipeline(
+    user_msg: str,
+    cfg: dict[str, Any],
+    secrets: dict[str, Any],
+    chat_id: str,
+    host_hooks: dict[str, Callable],
+) -> tuple[bool, str, str, dict[str, Any] | None]:
+    """Orquestrador estilo Antigravity para projetos grandes:
+    1) Escopo + arquivo .md em ~/Documentos/
+    2) Estrategista gera plano completo com etapas em checklist Markdown
+    3) Auditor Técnico revisa gargalos, segurança e critérios de pronto e atualiza o mesmo .md
+    Respeita cancelamento cooperativo em cada etapa."""
+    with _TRACE_LOCK:
+        _ORCH_STATS["runs_total"] += 1
+
+    is_cancelled = host_hooks.get("is_cancelled") or (lambda _cid: False)
+    docs_dir: Path = host_hooks["docs_dir"]
+    loc = host_hooks["get_os_locale"]()
+    lang_code = str(loc.get("lang_code") or "pt-BR").lower()
+
+    st_scope = start_step(chat_id, role="Escopo", title="Estruturando artefato de estratégia .md do projeto", engine="deterministic")
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    slug = _slugify_strategy(user_msg)
+    ts_tag = time.strftime("%Y%m%d-%H%M")
+    filename = f"estrategia-{slug}-{ts_tag}.md"
+    out_path = docs_dir / filename
+    finish_step(chat_id, st_scope, status="done", detail=filename)
+
+    if is_cancelled(chat_id):
+        return False, "Execução cancelada pelo usuário.", "SaviaOS Orchestrator", None
+
+    if lang_code.startswith("en"):
+        sys_plan = (
+            "You are a Staff Software Architect & Execution Strategist. "
+            "Produce a crisp, actionable Markdown execution strategy (.md) for a large project.\n"
+            "Mandatory Markdown structure:\n"
+            "# Strategy & Execution Plan — <Project Title>\n"
+            "## 1. Objective & Scope\n"
+            "## 2. Architecture & Technical Decisions\n"
+            "## 3. Execution Stages (Checklist)\n"
+            "Write 5 concise single-line Markdown checkboxes (no nested sub-bullets): `- [ ] **Stage 1 — <Name>**: objective, deliverable, and done criteria.`\n"
+            "## 4. Risks, Dependencies & Verification\n"
+            "Keep the whole plan concise (~450 words), concrete, zero fluff, never leave sections unfinished."
+        )
+    else:
+        sys_plan = (
+            f"Você é Arquiteto Sênior e Estrategista de Execução em {loc['lang_name']}. "
+            "Produza uma estratégia de execução em Markdown (.md) limpa, concreta e pronta para executar um projeto grande.\n"
+            "Estrutura obrigatória em Markdown:\n"
+            "# Estratégia & Plano de Execução — <Título do Projeto>\n"
+            "## 1. Objetivo & Escopo\n"
+            "## 2. Arquitetura & Decisões Técnicas\n"
+            "## 3. Etapas de Execução (Checklist)\n"
+            "Liste 5 etapas objetivas em 1 linha cada (sem sub-bullets longos) usando exatamente checkboxes Markdown: `- [ ] **Etapa 1 — <Nome>**: objetivo, entregável e critério de pronto.`\n"
+            "## 4. Riscos, Dependências & Critérios de Validação\n"
+            "Seja direto e conciso (~450 palavras no total) para concluir todas as seções sem cortes."
+        )
+
+    st_plan = start_step(chat_id, role="Estrategista", title="Gerando estratégia de etapas e arquitetura em .md")
+    peers = host_hooks["mesh_online_peers"]()
+    has_gpu_peer = any(bool((p.get("gpu") or {}).get("has_gpu")) for p in peers)
+    hybrid_pref = str(cfg.get("ai", {}).get("hybrid_escalation", "auto")).lower()
+    # Tenta Frontier opt-in primeiro; sem GPU remota, usa motor local rapido (20-35s) em vez de CPU 14B remoto (3+ min)
+    ok_p, plan_md, lbl_p = False, "", ""
+    if hybrid_pref != "off" and host_hooks.get("call_frontier_if_active"):
+        f_cfg = json.loads(json.dumps(cfg))
+        f_cfg.setdefault("ai", {})["num_predict"] = 1000
+        ok_p, plan_md, lbl_p = host_hooks["call_frontier_if_active"]([{"role": "user", "content": user_msg}], sys_plan, f_cfg, secrets)
+        if ok_p and plan_md:
+            lbl_p = f"{lbl_p} · híbrido"
+    if not ok_p:
+        plan_cfg = json.loads(json.dumps(cfg))
+        plan_cfg.setdefault("ai", {})["num_predict"] = 900 if has_gpu_peer else 760
+        plan_cfg["ai"]["think"] = False
+        ok_p, plan_md, lbl_p = host_hooks["call_llm"](
+            [{"role": "user", "content": user_msg}],
+            sys_plan,
+            plan_cfg,
+            secrets,
+            chat_id=chat_id,
+            allow_remote=True,
+        )
+    if is_cancelled(chat_id):
+        finish_step(chat_id, st_plan, status="error", detail="Cancelado pelo usuário", engine=lbl_p)
+        return False, "Execução cancelada pelo usuário.", lbl_p or "SaviaOS Orchestrator", None
+    if not ok_p or not plan_md:
+        finish_step(chat_id, st_plan, status="error", detail="Falha ao gerar estratégia", engine=lbl_p)
+        return False, plan_md or "Falha ao gerar estratégia.", lbl_p, None
+
+    plan_md = host_hooks["clean_output_deterministic"](plan_md).strip()
+    try:
+        out_path.write_text(plan_md + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    steps_parsed = _extract_strategy_steps(plan_md)
+    finish_step(chat_id, st_plan, status="done", detail=f"{len(steps_parsed)} etapa(s) salvas em {filename}", engine=lbl_p)
+
+    # Etapa 3: Auditoria Técnica (LLM quando GPU/Frontier estiver ativo; determinística rápida em nós CPU)
+    final_md = plan_md
+    if not is_cancelled(chat_id):
+        peers = host_hooks["mesh_online_peers"]()
+        has_fast_audit = ("híbrido" in (lbl_p or "").lower()) or any(bool((p.get("gpu") or {}).get("has_gpu")) for p in peers)
+        st_aud = start_step(chat_id, role="Auditor", title="Validando etapas, riscos e artefato .md", engine="deterministic" if not has_fast_audit else "")
+        if has_fast_audit:
+            aud_sys = (
+                f"Você é Revisor Técnico Crítico em {loc['lang_name']}. "
+                "Analise o plano abaixo e escreva APENAS uma seção curta (máximo 5 bullets objetivos) começando com "
+                "'## 5. Revisão Técnica & Próxima Ação Imediata', apontando riscos reais, dependências ocultas e qual entregável iniciar na Etapa 1."
+            )
+            aud_cfg = json.loads(json.dumps(cfg))
+            aud_cfg.setdefault("ai", {})["num_predict"] = 280
+            aud_cfg["ai"]["think"] = False
+            ok_a, aud_txt, lbl_a = host_hooks["call_llm"](
+                [{"role": "user", "content": f"PROJETO:\n{user_msg[:600]}\n\nPLANO GERADO:\n{plan_md[:2800]}"}],
+                aud_sys,
+                aud_cfg,
+                secrets,
+                chat_id=chat_id,
+            )
+            if is_cancelled(chat_id):
+                finish_step(chat_id, st_aud, status="error", detail="Cancelado pelo usuário", engine=lbl_a)
+                return False, "Execução cancelada pelo usuário.", lbl_a or lbl_p, None
+            if ok_a and aud_txt and aud_txt.strip():
+                aud_clean = host_hooks["clean_output_deterministic"](aud_txt).strip()
+                if not re.match(r"^#{1,3}\s+", aud_clean):
+                    aud_clean = "## 5. Revisão Técnica & Próxima Ação Imediata\n\n" + aud_clean
+                final_md = f"{plan_md}\n\n{aud_clean}"
+                try:
+                    out_path.write_text(final_md + "\n", encoding="utf-8")
+                except Exception:
+                    pass
+                finish_step(chat_id, st_aud, status="done", detail=f"Artefato auditado ({len(final_md)} chars)", engine=lbl_a)
+            else:
+                finish_step(chat_id, st_aud, status="done", detail="Plano validado", engine=lbl_a)
+        else:
+            finish_step(chat_id, st_aud, status="done", detail=f"{len(steps_parsed)} etapas prontas em ~/Documentos/{filename}")
+
+    artifact = {
+        "filename": filename,
+        "path": str(out_path),
+        "steps": steps_parsed,
+        "total_steps": len(steps_parsed),
+    }
+    return True, final_md, f"{lbl_p} · estratégia .md ({len(steps_parsed)} etapas)", artifact

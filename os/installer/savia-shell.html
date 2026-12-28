@@ -144,7 +144,65 @@
     .dot-run { width: 6px; height: 6px; border-radius: 99px; background: var(--amber); flex-shrink: 0; animation: pulse 1.2s infinite; }
     .dot-done { width: 6px; height: 6px; border-radius: 99px; background: var(--green); flex-shrink: 0; }
     .dot-err { width: 6px; height: 6px; border-radius: 99px; background: var(--red); flex-shrink: 0; }
+    .dot-cancel { width: 6px; height: 6px; border-radius: 99px; background: var(--muted); flex-shrink: 0; opacity: 0.65; }
+    .run-stop {
+      border: none; background: transparent; color: var(--muted); cursor: pointer;
+      width: 18px; height: 18px; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center;
+      font-size: 11px; flex-shrink: 0; padding: 0;
+    }
+    .run-stop:hover { background: rgba(239,68,68,0.18); color: #ef4444; }
     @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.28; } }
+
+    .plan-card {
+      margin: 10px 0 6px; border: 1px solid rgba(229,89,53,0.34); border-radius: 11px;
+      background: rgba(229,89,53,0.05); overflow: hidden;
+    }
+    .plan-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      padding: 8px 11px; border-bottom: 1px solid var(--border); background: rgba(229,89,53,0.07);
+    }
+    .plan-title { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; color: var(--text); }
+    .plan-pill {
+      font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+      background: rgba(229,89,53,0.16); color: #e55935;
+    }
+    .plan-acts { display: inline-flex; align-items: center; gap: 6px; }
+    .plan-btn {
+      border: 1px solid var(--border-strong); background: var(--side); color: var(--text);
+      border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: 600; cursor: pointer; font-family: inherit;
+    }
+    .plan-btn:hover { border-color: var(--accent); color: var(--accent); }
+    .plan-steps { display: flex; flex-direction: column; gap: 4px; padding: 8px 11px; }
+    .plan-step {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 12px; padding: 4px 6px; border-radius: 6px;
+    }
+    .plan-step:hover { background: var(--active); }
+    .plan-step-l { display: inline-flex; align-items: center; gap: 7px; min-width: 0; color: var(--text-2); }
+    .plan-step-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .plan-run-step {
+      border: 1px solid var(--border-strong); background: transparent; color: var(--muted);
+      border-radius: 5px; padding: 2px 7px; font-size: 10.5px; font-weight: 600; cursor: pointer; flex-shrink: 0; font-family: inherit;
+    }
+    .plan-run-step:hover { border-color: #e55935; color: #e55935; }
+    .plan-toggle {
+      display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 8px;
+      border: 1px solid var(--border-strong); background: var(--side); color: var(--text-2);
+      font-size: 11.8px; font-weight: 500; cursor: pointer; font-family: inherit;
+    }
+    .plan-toggle:hover { background: var(--active); color: var(--text); }
+    .plan-toggle.on { border-color: #e55935; background: rgba(229,89,53,0.14); color: #e55935; font-weight: 600; }
+    .stop-btn {
+      padding: 6px 12px; border-radius: 8px; border: 1px solid rgba(239,68,68,0.45);
+      background: rgba(239,68,68,0.14); color: #ef4444; font-weight: 600; font-size: 12.5px;
+      cursor: pointer; font-family: inherit; display: none; align-items: center; gap: 5px;
+    }
+    .stop-btn:hover { background: rgba(239,68,68,0.24); }
+    .orch-cancel-btn {
+      border: 1px solid rgba(239,68,68,0.4); background: rgba(239,68,68,0.1); color: #ef4444;
+      border-radius: 5px; padding: 1px 7px; font-size: 10.5px; font-weight: 600; cursor: pointer; font-family: inherit;
+    }
+    .orch-cancel-btn:hover { background: rgba(239,68,68,0.22); }
 
     .link-btn {
       background: transparent; border: none; color: var(--muted); font-size: 11px;
@@ -615,6 +673,10 @@
                 </button>
                 <div id="mcp-menu" class="mcp-pop" role="dialog" aria-label="Conectores MCP"></div>
               </div>
+              <button id="plan-toggle" type="button" class="plan-toggle" onclick="togglePlanMode()" title="Gerar artefato .md de estratégia e etapas para projetos grandes">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="13" y2="17"/></svg>
+                <span>Estratégia .md</span>
+              </button>
             </div>
             <div class="actions-right">
               <button id="mic-btn" type="button" class="mic-btn" onclick="toggleVoice()" title="Áudio">
@@ -622,7 +684,11 @@
                   <rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="19" x2="12" y2="22"/>
                 </svg>
               </button>
-              <button type="button" class="send-btn" onclick="send()">Enviar</button>
+              <button id="stop-btn" type="button" class="stop-btn" onclick="cancelRun(selectedChatId)" title="Cancelar ordem em andamento">
+                <svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5"/></svg>
+                <span>Parar</span>
+              </button>
+              <button id="send-btn" type="button" class="send-btn" onclick="send()">Enviar</button>
             </div>
           </div>
         </div>
@@ -643,12 +709,16 @@
     const mcpMenu = document.getElementById('mcp-menu');
     const runList = document.getElementById('run-list');
     const micBtn = document.getElementById('mic-btn');
+    const stopBtn = document.getElementById('stop-btn');
+    const sendBtn = document.getElementById('send-btn');
+    const planToggleBtn = document.getElementById('plan-toggle');
     const voiceNote = document.getElementById('voice-note');
 
     let chats = [];
     let selectedChatId = null;
     let enginesList = [];
     let selectedEngine = 'aios-mesh';
+    let planMode = false;
     let mcpServers = [];
     let mcpBrands = {};
     let mcpOverrides = {}; // serverId -> boolean for current session
@@ -1371,6 +1441,64 @@
         mcpBtn.focus();
       }
     });
+    function togglePlanMode() {
+      planMode = !planMode;
+      if (planToggleBtn) planToggleBtn.classList.toggle('on', planMode);
+    }
+    async function cancelRun(cid, ev) {
+      if (ev) { ev.stopPropagation(); ev.preventDefault(); }
+      if (!cid) return;
+      try {
+        await fetch('/api/runs/cancel', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ chat_id: cid }),
+        });
+      } catch (_) {}
+      await pollChats(true);
+    }
+    function openStrategyFile(fpath) {
+      if (!fpath) return;
+      fetch('/api/files/open', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ path: fpath }),
+      }).catch(() => {});
+    }
+    async function runStrategyStep(filename, stepIdx, stepTitle) {
+      inp.value = `Execute a Etapa ${stepIdx} (${stepTitle}) seguindo o plano em ~/Documentos/${filename}`;
+      planMode = false;
+      if (planToggleBtn) planToggleBtn.classList.remove('on');
+      await send();
+    }
+    function renderStrategyCard(art, rawMd) {
+      if (!art || !art.filename) return '';
+      const steps = Array.isArray(art.steps) ? art.steps : [];
+      const midx = msgCopyStore.push(String(rawMd || '')) - 1;
+      const stepsHtml = steps.length
+        ? `<div class="plan-steps">${steps.map(s => `
+            <div class="plan-step">
+              <span class="plan-step-l">
+                <span>${s.done ? '☑' : '☐'}</span>
+                <span class="plan-step-txt">${esc(s.title || ('Etapa ' + s.index))}</span>
+              </span>
+              <button type="button" class="plan-run-step" onclick="runStrategyStep('${esc(art.filename)}', ${Number(s.index) || 1}, '${esc(String(s.title || '').replace(/['\\\n\r]/g, ' '))}')">Executar →</button>
+            </div>`).join('')}</div>`
+        : '';
+      return `<div class="plan-card">
+        <div class="plan-head">
+          <span class="plan-title">
+            <span>📄 ${esc(art.filename)}</span>
+            ${steps.length ? `<span class="plan-pill">${steps.length} etapas</span>` : ''}
+          </span>
+          <span class="plan-acts">
+            <button type="button" class="plan-btn" onclick="openStrategyFile('${esc(art.path || art.filename)}')">Abrir .md</button>
+            <button type="button" class="plan-btn" onclick="copyMessage(${midx}, this)">Copiar .md</button>
+          </span>
+        </div>
+        ${stepsHtml}
+      </div>`;
+    }
     function renderSidebar() {
       if (!chats.length) {
         runList.innerHTML = '';
@@ -1378,9 +1506,12 @@
       }
       runList.innerHTML = chats.map(c => {
         const st = c.status || 'done';
-        const dotCls = st === 'running' ? 'dot-run' : (st === 'done' ? 'dot-done' : 'dot-err');
+        const dotCls = st === 'running' ? 'dot-run' : (st === 'done' ? 'dot-done' : (st === 'cancelled' ? 'dot-cancel' : 'dot-err'));
         const active = c.id === selectedChatId ? ' active' : '';
-        return `<button class="run-item${active}" onclick="selectChat('${esc(c.id)}')"><span class="${dotCls}"></span><span class="run-txt">${esc(c.title || 'Conversa')}</span></button>`;
+        const stopHtml = st === 'running'
+          ? `<span class="run-stop" role="button" title="Cancelar execução" onclick="cancelRun('${esc(c.id)}', event)">■</span>`
+          : '';
+        return `<button class="run-item${active}" onclick="selectChat('${esc(c.id)}')"><span class="${dotCls}"></span><span class="run-txt">${esc(c.title || 'Conversa')}</span>${stopHtml}</button>`;
       }).join('');
     }
     function selectChat(id) {
@@ -1419,10 +1550,14 @@
       const hdrLabel = running
         ? `Orquestrador SaviaOS · executando (${steps.length} ${steps.length === 1 ? 'passo' : 'passos'})`
         : `Orquestrador SaviaOS · ${steps.length} ${steps.length === 1 ? 'passo' : 'passos'} concluídos`;
+      const cancelInline = (isLive && selectedChatId)
+        ? `<button type="button" class="orch-cancel-btn" onclick="cancelRun('${esc(selectedChatId)}', event)">Cancelar</button>`
+        : '';
       return `<details class="orch-card"${running ? ' open' : ''}>
         <summary class="orch-sum">
           <span class="orch-dot ${running ? 'run' : ''}"></span>
           <span>${esc(hdrLabel)}</span>
+          ${cancelInline}
           <span class="orch-ms">${fmtMs(totalMs)}</span>
         </summary>
         <div class="orch-list">${rows}</div>
@@ -1464,11 +1599,18 @@
         }
         return `<div class="msg ai">${stepsHtml}${renderCodeBox(content, 'python')}${renderMsgFooter(content)}</div>`;
       }
-      return `<div class="msg ai">${stepsHtml}${md(content)}${renderMsgFooter(content)}</div>`;
+      const planCardHtml = meta.strategy_artifact ? renderStrategyCard(meta.strategy_artifact, content) : '';
+      return `<div class="msg ai">${stepsHtml}${planCardHtml}${md(content)}${renderMsgFooter(content)}</div>`;
+    }
+    function syncComposerRunState() {
+      const conv = chats.find(c => c.id === selectedChatId);
+      const isRun = Boolean(conv && conv.status === 'running');
+      if (stopBtn) stopBtn.style.display = isRun ? 'inline-flex' : 'none';
     }
     function renderMain(scrollBottom) {
       codeBlocksStore = [];
       msgCopyStore = [];
+      syncComposerRunState();
       const conv = chats.find(c => c.id === selectedChatId);
       if (!conv) {
         stream.innerHTML = `<div class="empty"><h1>O que vamos fazer?</h1></div>`;
@@ -1519,6 +1661,7 @@
       inp.value = '';
       voiceNote.style.display = 'none';
       const bodyObj = { prompt, chat_id: selectedChatId || '', engine };
+      if (planMode) bodyObj.mode = 'project_plan';
       if (mcpServers.length) bodyObj.mcp_server_ids = getActiveMcpIds();
       const res = await fetch('/api/runs', {
         method: 'POST', headers: {'Content-Type':'application/json'},

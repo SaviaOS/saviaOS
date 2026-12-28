@@ -478,6 +478,187 @@ def check_remote_compute_policy(mcfg: dict | None = None) -> tuple[bool, str]:
     return True, "ok"
 
 
+LIVE_RUNS_LOCK = threading.Lock()
+LIVE_RUN_IDS: dict[str, float] = {}
+LIVE_RUN_MAX_AGE_S = 600.0
+CANCEL_EVENTS: dict[str, threading.Event] = {}
+ACTIVE_RESPONSES: dict[str, list] = {}
+
+
+class RunCancelledError(Exception):
+    """Sinaliza cancelamento cooperativo/imediato solicitado pelo usuário."""
+
+
+def mark_run_live(run_id: str) -> None:
+    if not run_id:
+        return
+    rid = str(run_id)
+    with LIVE_RUNS_LOCK:
+        LIVE_RUN_IDS[rid] = time.monotonic()
+        CANCEL_EVENTS[rid] = threading.Event()
+        ACTIVE_RESPONSES.setdefault(rid, [])
+
+
+def mark_run_finished(run_id: str) -> None:
+    if not run_id:
+        return
+    rid = str(run_id)
+    with LIVE_RUNS_LOCK:
+        LIVE_RUN_IDS.pop(rid, None)
+        ACTIVE_RESPONSES.pop(rid, None)
+
+
+def is_run_cancelled(run_id: str) -> bool:
+    if not run_id:
+        return False
+    with LIVE_RUNS_LOCK:
+        ev = CANCEL_EVENTS.get(str(run_id))
+        return bool(ev and ev.is_set())
+
+
+def _force_close_io(obj) -> None:
+    if obj is None:
+        return
+    try:
+        sock = getattr(obj, "sock", None)
+        if sock is None:
+            raw_sock = getattr(getattr(obj, "fp", None), "raw", None)
+            sock = getattr(raw_sock, "_sock", None) if raw_sock is not None else None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        obj.close()
+    except Exception:
+        pass
+
+
+def register_run_response(run_id: str, resp) -> None:
+    if not run_id or resp is None:
+        return
+    rid = str(run_id)
+    should_close = False
+    with LIVE_RUNS_LOCK:
+        ev = CANCEL_EVENTS.get(rid)
+        if ev and ev.is_set():
+            should_close = True
+        else:
+            ACTIVE_RESPONSES.setdefault(rid, []).append(resp)
+    if should_close:
+        _force_close_io(resp)
+
+
+def unregister_run_response(run_id: str, resp) -> None:
+    if not run_id or resp is None:
+        return
+    rid = str(run_id)
+    with LIVE_RUNS_LOCK:
+        lst = ACTIVE_RESPONSES.get(rid)
+        if lst and resp in lst:
+            lst.remove(resp)
+
+
+def cancel_run(run_id: str) -> dict:
+    """Cancela imediatamente uma ordem em andamento: aborta streams HTTP ativos, libera ocupado e limpa bolinha amarela."""
+    rid = str(run_id or "").strip()
+    if not rid:
+        return {"ok": False, "error": "run_id vazio"}
+    to_close: list = []
+    with LIVE_RUNS_LOCK:
+        ev = CANCEL_EVENTS.setdefault(rid, threading.Event())
+        ev.set()
+        LIVE_RUN_IDS.pop(rid, None)
+        to_close = list(ACTIVE_RESPONSES.pop(rid, []))
+
+    # Fecha conexoes HTTP em andamento (Ollama/Mesh) para encerrar o worker sem desperdiçar CPU
+    for resp in to_close:
+        _force_close_io(resp)
+
+    partial_buf = STREAM_STATE.pop(rid, None)
+    partial_txt = clean_output_deterministic(partial_buf.get("text", "")) if isinstance(partial_buf, dict) and partial_buf.get("text") else ""
+    try:
+        savia_orchestrator.cancel_steps(rid)
+    except Exception:
+        pass
+    orch_steps = savia_orchestrator.pop_public_steps(rid)
+
+    now_t = datetime.now().strftime("%H:%M:%S")
+    with STATE_LOCK:
+        runs = load_runs()
+        changed_r = False
+        for r in runs:
+            if isinstance(r, dict) and r.get("id") == rid and r.get("status") == "running":
+                r["status"] = "cancelled"
+                r["finished_at"] = now_t
+                r["result"] = {"kind": "cancelled", "title": "Cancelada", "text": "Execução cancelada pelo usuário."}
+                changed_r = True
+        if changed_r:
+            save_runs(runs)
+
+        chats = load_chats()
+        changed_c = False
+        for c in chats:
+            if isinstance(c, dict) and c.get("id") == rid and c.get("status") == "running":
+                c["status"] = "cancelled"
+                c["updated_at"] = now_iso()
+                note_body = (
+                    f"{partial_txt.rstrip()}\n\n*— Execução cancelada pelo usuário.*"
+                    if len(partial_txt.strip()) >= 40
+                    else "*Execução cancelada pelo usuário.*"
+                )
+                meta_obj = {"kind": "cancelled", "title": "Cancelada"}
+                if orch_steps:
+                    meta_obj["steps"] = orch_steps
+                c.setdefault("messages", []).append({
+                    "role": "assistant",
+                    "content": note_body,
+                    "kind": "cancelled",
+                    "meta": meta_obj,
+                    "ts": now_iso(),
+                })
+                changed_c = True
+        if changed_c:
+            save_chats(chats)
+
+    return {"ok": True, "cancelled": True, "id": rid, "running": active_run_count()}
+
+
+def cancel_all_runs() -> dict:
+    with LIVE_RUNS_LOCK:
+        live_ids = set(LIVE_RUN_IDS.keys())
+    with STATE_LOCK:
+        for r in load_runs():
+            if isinstance(r, dict) and r.get("status") == "running" and r.get("id"):
+                live_ids.add(str(r["id"]))
+        for c in load_chats():
+            if isinstance(c, dict) and c.get("status") == "running" and c.get("id"):
+                live_ids.add(str(c["id"]))
+    cancelled = []
+    for rid in live_ids:
+        cancel_run(rid)
+        cancelled.append(rid)
+    return {"ok": True, "cancelled_ids": cancelled, "count": len(cancelled), "running": active_run_count()}
+
+
+def _prune_stale_live_runs_locked() -> None:
+    now = time.monotonic()
+    stale = [rid for rid, ts in LIVE_RUN_IDS.items() if (now - ts) > LIVE_RUN_MAX_AGE_S]
+    for rid in stale:
+        LIVE_RUN_IDS.pop(rid, None)
+
+
+def is_run_live(run_id: str) -> bool:
+    if not run_id:
+        return False
+    with LIVE_RUNS_LOCK:
+        _prune_stale_live_runs_locked()
+        return str(run_id) in LIVE_RUN_IDS
+
+
 def load_runs() -> list:
     data = read_json(RUNS_PATH, [])
     return data if isinstance(data, list) else []
@@ -488,7 +669,47 @@ def save_runs(runs: list) -> None:
 
 
 def active_run_count() -> int:
-    return sum(1 for r in load_runs() if r.get("status") == "running")
+    """Conta apenas execuções realmente vivas em memória (nunca soma runs zumbis presas no JSON em disco)."""
+    with LIVE_RUNS_LOCK:
+        _prune_stale_live_runs_locked()
+        return len(LIVE_RUN_IDS)
+
+
+def reap_zombie_runs_on_startup() -> tuple[int, int]:
+    """No startup do serviço, limpa qualquer run/chat preso com status='running' de execuções anteriores."""
+    now_t = datetime.now().strftime("%H:%M:%S")
+    reaped_runs = 0
+    reaped_chats = 0
+    with STATE_LOCK:
+        runs = load_runs()
+        changed_runs = False
+        for r in runs:
+            if isinstance(r, dict) and r.get("status") == "running":
+                r["status"] = "error"
+                r["finished_at"] = r.get("finished_at") or now_t
+                if not r.get("result"):
+                    r["result"] = {
+                        "kind": "blocked",
+                        "title": "Interrompida",
+                        "text": "Execução interrompida ao reiniciar o serviço Savia.",
+                    }
+                reaped_runs += 1
+                changed_runs = True
+        if changed_runs:
+            save_runs(runs)
+
+        chats = load_chats()
+        changed_chats = False
+        for c in chats:
+            if isinstance(c, dict) and c.get("status") == "running":
+                msgs = c.get("messages") or []
+                last_role = msgs[-1].get("role") if msgs and isinstance(msgs[-1], dict) else ""
+                c["status"] = "done" if last_role == "assistant" else "error"
+                reaped_chats += 1
+                changed_chats = True
+        if changed_chats:
+            save_chats(chats)
+    return reaped_runs, reaped_chats
 
 
 LOCALE_PATH = CFG_DIR / "locale.json"
@@ -2054,6 +2275,8 @@ def wait_for_strong_peer(chat_id: str = "", min_b: float = 6.5, max_wait_s: floa
                 "text": f"⏳ Aguardando nó forte **{target_name}** ({target_mod}) liberar fila para manter precisão técnica…",
                 "label": f"Fila · {target_name}",
             }
+        if chat_id and is_run_cancelled(chat_id):
+            raise RunCancelledError("cancelled")
         time.sleep(0.8)
     return None
 
@@ -3029,27 +3252,36 @@ def call_lan_sharded_llama(plan: dict, messages: list[dict], system_prompt: str,
         STREAM_STATE[chat_id] = {"text": "", "label": label}
     try:
         with urllib.request.urlopen(req, timeout=240) as resp:
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", "replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                body = line[5:].strip()
-                if body == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(body)
-                    delta = ((chunk.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
-                    if delta:
-                        acc.append(delta)
-                        if chat_id:
-                            STREAM_STATE[chat_id]["text"] = "".join(acc)
-                except Exception:
-                    continue
+            register_run_response(chat_id, resp)
+            try:
+                for raw_line in resp:
+                    if chat_id and is_run_cancelled(chat_id):
+                        raise RunCancelledError("cancelled")
+                    line = raw_line.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    body = line[5:].strip()
+                    if body == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(body)
+                        delta = ((chunk.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
+                        if delta:
+                            acc.append(delta)
+                            if chat_id:
+                                STREAM_STATE[chat_id]["text"] = "".join(acc)
+                    except Exception:
+                        continue
+            finally:
+                unregister_run_response(chat_id, resp)
         clean = re.sub(r"<think>.*?</think>\s*", "", "".join(acc), flags=re.S).strip()
         if clean:
             return True, clean, label
+    except RunCancelledError:
+        raise
     except Exception:
-        pass
+        if chat_id and is_run_cancelled(chat_id):
+            raise RunCancelledError("cancelled")
     finally:
         if chat_id:
             STREAM_STATE.pop(chat_id, None)
@@ -3404,46 +3636,56 @@ def call_llm(
                         timeout=300,
                         expected_sha256=pin,
                     ) as resp:
-                        ctype = (resp.headers.get("Content-Type") or "").lower()
-                        if "ndjson" in ctype or "event-stream" in ctype:
-                            acc_rem: list[str] = []
-                            for raw_line in resp:
-                                line = raw_line.decode("utf-8", "replace").strip()
-                                if not line:
-                                    continue
-                                if line.startswith("data:"):
-                                    line = line[5:].strip()
-                                try:
-                                    ev = json.loads(line)
-                                except Exception:
-                                    continue
-                                if ev.get("model"):
-                                    rmod = ev["model"]
-                                if ev.get("reset"):
-                                    acc_rem.clear()
-                                    if chat_id:
-                                        STREAM_STATE[chat_id]["text"] = ""
-                                    continue
-                                tok_s = ev.get("token") or ""
-                                if tok_s:
-                                    acc_rem.append(tok_s)
-                                    if chat_id:
-                                        STREAM_STATE[chat_id]["text"] = "".join(acc_rem)
-                                if ev.get("done"):
-                                    final_text = (ev.get("text") or "".join(acc_rem)).strip()
-                                    break
-                            if not final_text:
-                                final_text = "".join(acc_rem).strip()
-                        else:
-                            d = json.loads(resp.read().decode("utf-8", "replace"))
-                            final_text = (d.get("text") or "").strip()
-                            rmod = d.get("model") or rmod
+                        register_run_response(chat_id, resp)
+                        try:
+                            ctype = (resp.headers.get("Content-Type") or "").lower()
+                            if "ndjson" in ctype or "event-stream" in ctype:
+                                acc_rem: list[str] = []
+                                for raw_line in resp:
+                                    if chat_id and is_run_cancelled(chat_id):
+                                        raise RunCancelledError("cancelled")
+                                    line = raw_line.decode("utf-8", "replace").strip()
+                                    if not line:
+                                        continue
+                                    if line.startswith("data:"):
+                                        line = line[5:].strip()
+                                    try:
+                                        ev = json.loads(line)
+                                    except Exception:
+                                        continue
+                                    if ev.get("model"):
+                                        rmod = ev["model"]
+                                    if ev.get("reset"):
+                                        acc_rem.clear()
+                                        if chat_id:
+                                            STREAM_STATE[chat_id]["text"] = ""
+                                        continue
+                                    tok_s = ev.get("token") or ""
+                                    if tok_s:
+                                        acc_rem.append(tok_s)
+                                        if chat_id:
+                                            STREAM_STATE[chat_id]["text"] = "".join(acc_rem)
+                                    if ev.get("done"):
+                                        final_text = (ev.get("text") or "".join(acc_rem)).strip()
+                                        break
+                                if not final_text:
+                                    final_text = "".join(acc_rem).strip()
+                            else:
+                                d = json.loads(resp.read().decode("utf-8", "replace"))
+                                final_text = (d.get("text") or "").strip()
+                                rmod = d.get("model") or rmod
+                        finally:
+                            unregister_run_response(chat_id, resp)
                     if final_text:
                         _clear_peer_failure(peer.get("ip", ""), int(peer.get("port", 7777)))
                         mod_part = f" · {rmod}" if rmod else ""
                         t_part = " · think" if want_think else ""
                         return True, final_text, f"Mesh · {peer.get('hostname', peer['ip'])}{mod_part}{t_part} ({tls_tag}{tag} · {peer.get('rtt_ms', '?')}ms)"
+                except RunCancelledError:
+                    raise
                 except Exception:
+                    if chat_id and is_run_cancelled(chat_id):
+                        raise RunCancelledError("cancelled")
                     _mark_peer_failure(peer.get("ip", ""), int(peer.get("port", 7777)))
                 finally:
                     if chat_id:
@@ -3483,13 +3725,27 @@ def call_llm(
                     if any(k in model.lower() for k in ("qwen3", "gemma4")):
                         req_body["think"] = think_flag
                     payload = json.dumps(req_body).encode("utf-8")
-                    req = urllib.request.Request(f"{base.rstrip('/')}/api/chat", data=payload, headers={"Content-Type": "application/json"}, method="POST")
+                    u_oll = urllib.parse.urlparse(f"{base.rstrip('/')}/api/chat")
+                    conn_cls = http.client.HTTPSConnection if u_oll.scheme == "https" else http.client.HTTPConnection
+                    conn = conn_cls(u_oll.hostname or "127.0.0.1", u_oll.port or (443 if u_oll.scheme == "https" else 80), timeout=290)
                     acc = []
                     if chat_id:
                         STREAM_STATE[chat_id] = {"text": "", "label": st["label"]}
                     try:
-                        with urllib.request.urlopen(req, timeout=290) as resp:
+                        conn.connect()
+                        register_run_response(chat_id, conn)
+                        if chat_id and is_run_cancelled(chat_id):
+                            raise RunCancelledError("cancelled")
+                        conn.request("POST", u_oll.path or "/api/chat", body=payload, headers={"Content-Type": "application/json"})
+                        resp = conn.getresponse()
+                        if resp.status >= 400:
+                            err_b = resp.read().decode("utf-8", "replace")[:260]
+                            raise urllib.error.HTTPError(f"{base.rstrip('/')}/api/chat", resp.status, resp.reason, resp.headers, None)
+                        register_run_response(chat_id, resp)
+                        try:
                             for raw_line in resp:
+                                if chat_id and is_run_cancelled(chat_id):
+                                    raise RunCancelledError("cancelled")
                                 if not raw_line.strip():
                                     continue
                                 chunk = json.loads(raw_line.decode("utf-8", "replace"))
@@ -3500,7 +3756,20 @@ def call_llm(
                                         STREAM_STATE[chat_id]["text"] = "".join(acc)
                                 if chunk.get("done"):
                                     break
+                        finally:
+                            unregister_run_response(chat_id, resp)
+                    except RunCancelledError:
+                        raise
+                    except Exception:
+                        if chat_id and is_run_cancelled(chat_id):
+                            raise RunCancelledError("cancelled")
+                        raise
                     finally:
+                        unregister_run_response(chat_id, conn)
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
                         if chat_id:
                             STREAM_STATE.pop(chat_id, None)
                     raw_out = "".join(acc)
@@ -3520,6 +3789,8 @@ def call_llm(
                         f"Revise fórmulas, comandos de produção e segurança antes de aplicar.\n\n{clean}"
                     )
                 return True, clean, f"{st['label']}{graceful_local_tag}"
+    except RunCancelledError:
+        raise
     except urllib.error.HTTPError as e:
         err = ""
         try:
@@ -4092,6 +4363,10 @@ def _blocked_reply(tool_id: str, reason: str = "") -> dict:
 
 
 def _upsert_run(run_id: str, title: str, prompt: str, engine: str, status: str, result=None, started_at: str = "") -> None:
+    if status == "running":
+        mark_run_live(run_id)
+    else:
+        mark_run_finished(run_id)
     runs = load_runs()
     now_t = datetime.now().strftime("%H:%M:%S")
     existing = next((r for r in runs if r.get("id") == run_id), None)
@@ -4119,7 +4394,7 @@ def _upsert_run(run_id: str, title: str, prompt: str, engine: str, status: str, 
     save_runs(runs)
 
 
-def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user_append: bool = False, mcp_server_ids: list | None = None) -> dict:
+def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user_append: bool = False, mcp_server_ids: list | None = None, force_mode: str = "") -> dict:
     low = msg.lower().strip()
     cfg, secrets, perms = load_config(), load_secrets(), load_permissions()
     with STATE_LOCK:
@@ -4150,6 +4425,8 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
     savia_orchestrator.reset_trace(conv["id"])
 
     def finish(resp: dict) -> dict:
+        if is_run_cancelled(conv["id"]):
+            return {"chat_id": conv["id"], "kind": "cancelled", "title": "Cancelada", "text": "Execução cancelada pelo usuário."}
         resp["chat_id"] = conv["id"]
         orch_steps = savia_orchestrator.pop_public_steps(conv["id"])
         if orch_steps and not resp.get("steps"):
@@ -4487,7 +4764,7 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
     ai_st = get_ai_status(cfg, secrets)
     if ai_st["ready"]:
         mcp_prompt = savia_mcp.build_chat_tools_prompt(mcp_server_ids)
-        orch_mode = savia_orchestrator.classify_orchestration_mode(msg, has_mcp_tools=bool(mcp_prompt))
+        orch_mode = savia_orchestrator.classify_orchestration_mode(msg, has_mcp_tools=bool(mcp_prompt), force_mode=force_mode)
         has_calc_kw = any(w in low for w in ("juros", "composto", "parcela", "financiamento", "porcentagem", "percentual", "cobertura", "dividindo", "calcula", "calcule", "rende", "rendimento", "equa", "desvio padr", "média", "media ", "converte ", "converter "))
         has_digits = bool(re.search(r"\d", low))
         has_os_cue = any(w in low for w in ("pasta", "arquivo", "download", "document", "lixeira", "terminal", "console", "navegador", "chrome", "ajuste", "configuraç", "artcraft", "abrir", "abre ", "acessa", "site ", "url", "http", ".com", ".dev", ".br", ".org", "olhada", "ver meus"))
@@ -4538,14 +4815,18 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             "run_python_bwrap": _run_python_in_bwrap,
             "fetch_web_answer": fetch_web_answer,
             "savia_mcp": savia_mcp,
+            "is_cancelled": is_run_cancelled,
             "queue_approval": lambda src, act, det: add_approval({"source": src, "action": act, "detail": det}),
             "docs_dir": DOCS_DIR,
         }
         sys_prompt = ((OS_EXECUTIVE_PROMPT + "\n\n") if allow_exec_tags else "") + base_sys + mcp_prompt + web_ctx
+        strategy_artifact = None
         if orch_mode == "contract_draft":
             ok, text, label = savia_orchestrator.run_contract_draft_pipeline(msg, cfg, secrets, conv["id"], orch_hooks)
         elif orch_mode == "contract_review":
             ok, text, label = savia_orchestrator.run_contract_review_pipeline(msg, cfg, secrets, conv["id"], orch_hooks)
+        elif orch_mode == "project_plan":
+            ok, text, label, strategy_artifact = savia_orchestrator.run_project_strategy_pipeline(msg, cfg, secrets, conv["id"], orch_hooks)
         elif orch_mode == "multi_agent":
             ok, text, label = savia_orchestrator.run_parallel_multi_agent(msg, cfg, secrets, conv["id"], orch_hooks)
         elif orch_mode == "mcp_loop":
@@ -4553,6 +4834,8 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             ok, text, label = savia_orchestrator.run_react_mcp_loop(conv["messages"], mcp_sys, cfg, secrets, conv["id"], orch_hooks)
         else:
             ok, text, label = call_llm(conv["messages"], sys_prompt, cfg, secrets, chat_id=conv["id"])
+        if is_run_cancelled(conv["id"]):
+            return finish({"kind": "cancelled", "title": "Cancelada", "text": "Execução cancelada pelo usuário."})
         if ok and text:
             m_act = re.search(r"\[\s*A[ÇC][ÃA]O\s*:\s*([a-z_]+)\s*\|\s*([^\]]+)\]", text, re.I) if allow_exec_tags else None
             if m_act:
@@ -4593,9 +4876,10 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             # 3. DLP de saida: bloqueia vazamento de tokens/chaves/canarios marcados para nao repetir
             text = sanitize_output_dlp(msg, text)
             # 3b. Auto-salva documentos estruturados (contratos/relatorios/propostas) em ~/Documentos com links clicaveis
-            doc_footer = _auto_save_generated_doc(msg, text)
-            if doc_footer:
-                text = text.rstrip() + doc_footer
+            if not strategy_artifact:
+                doc_footer = _auto_save_generated_doc(msg, text)
+                if doc_footer:
+                    text = text.rstrip() + doc_footer
             if orch_mode in ("contract_draft", "contract_review"):
                 loc_r = get_os_locale()["lang_code"]
                 rev_note = (
@@ -4609,7 +4893,10 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             adv = localized_risk_advisory(t_risk, label)
             if adv and "Aviso técnico" not in text and "Aviso de Risco" not in text and "Technical Notice" not in text:
                 text = text.rstrip() + adv
-            return finish({"kind": "chat", "title": f"{label} · verificado" if web_ctx else label, "text": text})
+            res_payload = {"kind": "chat", "title": f"{label} · verificado" if web_ctx else label, "text": text}
+            if strategy_artifact:
+                res_payload["strategy_artifact"] = strategy_artifact
+            return finish(res_payload)
         return finish({"kind": "chat", "title": "Erro no provedor de IA", "text": f"Não consegui resposta de **{label}** ({text}).", "action": {"label": "Abrir AIOS Intelligence", "open_settings": "ai"}})
 
     return finish({
@@ -5726,7 +6013,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/runs":
             runs = load_runs()
-            self._json(200, {"running": sum(1 for r in runs if r.get("status") == "running"), "runs": runs})
+            healed = False
+            now_t = datetime.now().strftime("%H:%M:%S")
+            for r in runs:
+                if isinstance(r, dict) and r.get("status") == "running" and not is_run_live(str(r.get("id") or "")):
+                    r["status"] = "error"
+                    r["finished_at"] = r.get("finished_at") or now_t
+                    healed = True
+            if healed:
+                save_runs(runs)
+            self._json(200, {"running": active_run_count(), "runs": runs})
             return
         if path == "/mesh/ping":
             if _check_auth_ratelimit(cip, limit=30, window_s=60.0):
@@ -5786,14 +6082,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/chats":
             chats = load_chats()
+            healed_chats = False
             for c in chats:
                 cid_k = c.get("id")
+                if c.get("status") == "running" and not is_run_live(str(cid_k or "")):
+                    msgs_c = c.get("messages") or []
+                    last_role = msgs_c[-1].get("role") if msgs_c and isinstance(msgs_c[-1], dict) else ""
+                    c["status"] = "done" if last_role == "assistant" else "error"
+                    healed_chats = True
                 st_buf = STREAM_STATE.get(cid_k)
                 if st_buf and st_buf.get("text"):
                     c["streaming_text"] = clean_output_deterministic(st_buf["text"])
                 live_steps = savia_orchestrator.get_public_steps(cid_k)
                 if live_steps:
                     c["agent_steps"] = live_steps
+            if healed_chats:
+                save_chats(chats)
             self._json(200, {"chats": chats})
             return
         if path == "/api/orchestrator/status":
@@ -5971,11 +6275,21 @@ class Handler(BaseHTTPRequestHandler):
             if not msg:
                 self._json(400, {"error": "empty message"})
                 return
-            self._json(200, handle_chat_message(msg, str(data.get("chat_id", "")).strip()))
+            cid_req = str(data.get("chat_id", "")).strip()
+            if cid_req:
+                mark_run_live(cid_req)
+            try:
+                resp = handle_chat_message(msg, cid_req)
+            finally:
+                if cid_req:
+                    mark_run_finished(cid_req)
+            self._json(200, resp)
             return
 
         if path == "/api/chats/delete":
-            cid = str(data.get("chat_id", "")).strip()
+            cid = str(data.get("chat_id") or data.get("id") or "").strip()
+            if cid and is_run_live(cid):
+                cancel_run(cid)
             chats = [c for c in load_chats() if c["id"] != cid]
             save_chats(chats)
             self._json(200, {"ok": True, "chats": chats})
@@ -5985,6 +6299,7 @@ class Handler(BaseHTTPRequestHandler):
             prompt = str(data.get("prompt", "")).strip()
             chat_id = str(data.get("chat_id", "")).strip()
             engine = str(data.get("engine", "aios-mesh")).strip() or "aios-mesh"
+            force_mode = str(data.get("mode", "")).strip()
             mcp_ids = data.get("mcp_server_ids") if isinstance(data.get("mcp_server_ids"), list) else None
             if not prompt:
                 self._json(400, {"error": "empty prompt"})
@@ -6012,26 +6327,41 @@ class Handler(BaseHTTPRequestHandler):
                 save_chats(chats)
             _upsert_run(conv["id"], conv["title"], prompt, engine, "running")
 
-            def _bg_worker(p=prompt, cid=conv["id"], eng=engine, mids=mcp_ids):
+            def _bg_worker(p=prompt, cid=conv["id"], eng=engine, mids=mcp_ids, fmode=force_mode):
                 try:
-                    handle_chat_message(p, chat_id=cid, engine=eng, skip_user_append=True, mcp_server_ids=mids)
+                    handle_chat_message(p, chat_id=cid, engine=eng, skip_user_append=True, mcp_server_ids=mids, force_mode=fmode)
+                except RunCancelledError:
+                    pass
                 except Exception as exc:
-                    fresh = load_chats()
-                    t = next((c for c in fresh if c["id"] == cid), None)
-                    if t:
-                        t["status"] = "error"
-                        t["messages"].append({"role": "assistant", "content": str(exc), "kind": "blocked", "meta": {"title": "Erro"}, "ts": now_iso()})
-                        save_chats(fresh)
-                    _upsert_run(cid, p[:42], p, eng, "error", result={"kind": "blocked", "title": "Erro", "text": str(exc)})
+                    if not is_run_cancelled(cid):
+                        with STATE_LOCK:
+                            fresh = load_chats()
+                            t = next((c for c in fresh if c["id"] == cid), None)
+                            if t:
+                                t["status"] = "error"
+                                t["messages"].append({"role": "assistant", "content": str(exc), "kind": "blocked", "meta": {"title": "Erro"}, "ts": now_iso()})
+                                save_chats(fresh)
+                        _upsert_run(cid, p[:42], p, eng, "error", result={"kind": "blocked", "title": "Erro", "text": str(exc)})
+                finally:
+                    mark_run_finished(cid)
 
             threading.Thread(target=_bg_worker, daemon=True).start()
             self._json(202, {"id": conv["id"], "chat_id": conv["id"], "status": "running"})
             return
 
+        if path == "/api/runs/cancel":
+            if data.get("all"):
+                self._json(200, cancel_all_runs())
+            else:
+                cid = str(data.get("chat_id") or data.get("id") or "").strip()
+                res = cancel_run(cid)
+                self._json(200 if res.get("ok") else 400, res)
+            return
+
         if path == "/api/runs/clear":
-            running_chats = [c for c in load_chats() if c.get("status") == "running"]
+            running_chats = [c for c in load_chats() if c.get("status") == "running" and is_run_live(str(c.get("id") or ""))]
             save_chats(running_chats)
-            running_runs = [r for r in load_runs() if r.get("status") == "running"]
+            running_runs = [r for r in load_runs() if r.get("status") == "running" and is_run_live(str(r.get("id") or ""))]
             save_runs(running_runs)
             self._json(200, {"ok": True})
             return
@@ -7074,6 +7404,7 @@ def ensure_desktop_mesh_listener(mcfg: dict | None = None) -> dict:
 
 
 if __name__ == "__main__":
+    reap_zombie_runs_on_startup()
     is_node_only = os.environ.get("SAVIAOS_NODE_ONLY") == "1"
     import signal
     if hasattr(signal, "SIGHUP"):
