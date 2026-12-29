@@ -53,7 +53,7 @@ apt-get install -y -qq --no-install-recommends \
   pipewire pipewire-audio wireplumber \
   bubblewrap podman python3 pandoc shellcheck poppler-utils \
   swaybg labwc waybar foot wl-clipboard xdg-desktop-portal-wlr \
-  seatd dbus-user-session libpam-systemd \
+  seatd dbus-user-session libpam-systemd polkitd pkexec lxpolkit \
   libegl-mesa0 libgl1-mesa-dri libgles2 xwayland \
   python3-gi gir1.2-gtk-4.0 gir1.2-webkit-6.0 gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1 \
   libayatana-appindicator3-1 librsvg2-common fuzzel pcmanfm adwaita-icon-theme papirus-icon-theme wlrctl \
@@ -125,18 +125,6 @@ if [[ -d "${PAYLOAD}/systemd" ]]; then
 fi
 printf '{"auto_update": false, "channel": "stable"}\n' > /etc/saviaos-updater.json
 chmod 0644 /etc/saviaos-updater.json
-mkdir -p /etc/sudoers.d
-cat > /etc/sudoers.d/saviaos-updater <<'EOF'
-# Permite atualizar o SaviaOS via Ajustes -> Sistema sem exigir senha interativa
-%sudo ALL=(root) NOPASSWD: /usr/local/bin/savia-update
-EOF
-chmod 0440 /etc/sudoers.d/saviaos-updater
-
-cat > /etc/sudoers.d/saviaos-store <<'EOF'
-# Permite instalar e remover apps pela Mini Loja nativa sem exigir senha interativa
-%sudo ALL=(root) NOPASSWD: /usr/local/bin/savia-app-install
-EOF
-chmod 0440 /etc/sudoers.d/saviaos-store
 
 install -m 0755 "${PAYLOAD}/savia-ui-server.py" /usr/local/share/saviaos/savia-ui-server.py
 for mod in savia_orchestrator.py savia_mcp.py savia_i18n.py savia_inbox.py savia_apps.py savia_store.py; do

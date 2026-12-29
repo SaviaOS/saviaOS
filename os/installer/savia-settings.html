@@ -337,9 +337,10 @@
     }
     async function toggleAutoUpdate() {
       const next = !(updInfo ? updInfo.auto_update !== false : true);
-      await fetch('/api/system/update/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ auto_update: next }) });
+      const res = await (await fetch('/api/system/update/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ auto_update: next }) })).json();
       if (!updInfo) updInfo = { ok: true, current_version: '0.2.0-beta.4' };
-      updInfo.auto_update = next; render();
+      if (res.ok) { updInfo.auto_update = next; updInfo.error = ''; } else updInfo.error = res.error;
+      render();
     }
     async function applySystemUpdate() {
       updBusy = true; render();
@@ -1238,7 +1239,8 @@
       }, immediate ? 0 : 60);
     }
     async function togglePodman() {
-      await fetch('/api/settings/podman', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+      const res = await (await fetch('/api/settings/podman', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' })).json();
+      if (!res.ok) alert(res.error || 'Falha ao alterar o Podman');
       await load();
     }
     async function setupEngine(id) {

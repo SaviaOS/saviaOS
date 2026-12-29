@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SaviaOS Native App Store Installer Helper (zero nginx, zero npx).
-# Whitelisted via /etc/sudoers.d/saviaos-store for 1-click GUI installs.
+# Runs as root: the GUI calls it through pkexec, which asks for the password.
 set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
@@ -24,7 +24,7 @@ require_known_pkg() {
   fi
 }
 
-PROTECTED_REMOVE_PKGS=" ufw bubblewrap podman ca-certificates sudo labwc greetd network-manager wpasupplicant openssh-server gnupg openssl python3 python3-minimal systemd systemd-sysv dbus dbus-user-session base-files libc6 bash dash apt dpkg "
+PROTECTED_REMOVE_PKGS=" ufw bubblewrap podman ca-certificates sudo polkitd pkexec lxpolkit labwc greetd network-manager wpasupplicant openssh-server gnupg openssl python3 python3-minimal systemd systemd-sysv dbus dbus-user-session base-files libc6 bash dash apt dpkg "
 
 require_removable_pkg() {
   local p="$1"
@@ -130,7 +130,7 @@ case "$CMD" in
     trap 'rm -rf "$TMP_DIR"' EXIT
     TMP_DEB="${TMP_DIR}/obsidian-${ARCH}.deb"
     echo "[savia-store] Buscando última release oficial do Obsidian (${ARCH})..."
-    META="$(python3 - "$ARCH" <<'PY'
+    META="$(python3 -I - "$ARCH" <<'PY'
 import json, sys, urllib.request
 arch = sys.argv[1]
 prefix = "https://github.com/obsidianmd/obsidian-releases/releases/download/"
