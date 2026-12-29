@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -32,7 +33,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 HOME = Path.home()
@@ -49,10 +50,12 @@ CALL_TIMEOUT_S = 35
 MAX_OUTPUT_CHARS = 20000
 
 FORBIDDEN_CMD_RE = re.compile(r"[;&|`$<>()\r\n]")
+SECRET_ENV_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)$", re.I)
 _FORBIDDEN_STDIO_ENV_RE = re.compile(r"^(LD_|DYLD_|NODE_OPTIONS$|PYTHON|BASH_ENV$|ENV$|PATH$|HOME$|SHELL$|IFS$|NPM_CONFIG_|UV_)", re.I)
 _ALLOWED_STDIO_BINS = {"npx", "uvx", "node", "python3", "python", "docker", "podman", "deno", "bun"}
 _RESERVED_HTTP_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "content-type", "mcp-protocol-version"}
-_SENSITIVE_REDIRECT_HEADERS = {"authorization", "cookie", "x-api-key", "api-key", "x-savia-token"}
+# Lista permitida: no modo "headers" qualquer cabeçalho pode ser a credencial.
+_CROSS_ORIGIN_HEADERS = {"user-agent", "accept"}
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _MAX_PENDING_OAUTH = 64
 _MAX_HTTP_BYTES = 2 * 1024 * 1024
@@ -330,11 +333,33 @@ def is_mcp_tool_write(tool_name: str, annotations: dict | None = None) -> bool:
     return True
 
 
+def _is_preset(srv: dict[str, Any]) -> bool:
+    """Compara o destino real, não o presetId, que não impede trocar a URL ou o comando."""
+    if srv.get("transport") == "stdio":
+        return any(p["transport"] == "stdio" and (p["command"], p["args"]) == (srv.get("command"), srv.get("args")) for p in EXTERNAL_MCP_PRESETS)
+    # n8n fica de fora: a URL do preset é só um exemplo, qualquer um pode registrar aquele host.
+    return _url_origin_key(srv.get("url") or "") in {_url_origin_key(p["url"]) for p in EXTERNAL_MCP_PRESETS if p.get("url") and p["id"] != "n8n"}
+
+
+def _classified_tools(srv: dict[str, Any]) -> list[dict[str, Any]]:
+    """Fora do catálogo o próprio servidor escolhe o nome e o readOnlyHint, que então não provam que a ferramenta só lê.
+    Reclassifica a cada leitura: o que foi gravado pode ter confiado neles."""
+    preset = _is_preset(srv)
+    out = []
+    for t in srv.get("tools") or []:
+        ann = t if preset or t.get("readOnlyHint") is not True else {**t, "readOnlyHint": None}
+        write = bool(t.get("inferredWrite", True)) or is_mcp_tool_write(t.get("name", ""), ann)
+        out.append({**t, "inferredWrite": write, "needsReview": write or not preset})
+    return out
+
+
 def _is_unsafe_ip(ip_str: str, allow_private: bool) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str.strip("[]"))
     except ValueError:
         return True
+    if ip.is_loopback:  # antes de is_reserved, que inclui ::1
+        return not allow_private
     if ip == _ALIBABA_IMDS_IP or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
         return True
     if not allow_private and not ip.is_global:
@@ -356,6 +381,21 @@ def _url_origin_key(raw_url: str) -> tuple[str, str, int | None]:
     if port is None:
         port = 443 if p.scheme == "https" else (80 if p.scheme == "http" else None)
     return (p.scheme.lower(), (p.hostname or "").lower(), port)
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = _url_origin_key(url)[1]
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost" or host.endswith(".localhost")
+
+
+def _allow_local_for(base_url: str, url: str, allow_localhost: bool) -> bool:
+    """A permissão de rede interna vale para o endereço que o usuário configurou, não para outro que o servidor indicar."""
+    return allow_localhost and (
+        _url_origin_key(url) == _url_origin_key(base_url) or (_is_loopback_url(url) and _is_loopback_url(base_url))
+    )
 
 
 def _validate_stdio_spec(command: str, env_map: dict[str, Any] | None = None) -> None:
@@ -449,7 +489,7 @@ def _to_public(srv: dict[str, Any]) -> dict[str, Any]:
                 secret_val = str(v)
                 break
     oauth_toks = srv.get("oauthTokens") or {}
-    tools = srv.get("tools") or []
+    tools = _classified_tools(srv)
     return {
         "id": srv["id"],
         "presetId": srv.get("presetId") or "",
@@ -472,7 +512,7 @@ def _to_public(srv: dict[str, Any]) -> dict[str, Any]:
         "envKeys": sorted((srv.get("env") or {}).keys()),
         "oauthConnected": bool(oauth_toks.get("access_token")),
         "oauthExpiresAt": srv.get("oauthExpiresAt") or "",
-        "verified": bool(srv.get("verified", False)),
+        "verified": bool(srv.get("verified", False)) and _command_confirmed(srv),
         "toolsCount": len(tools),
         "tools": tools,
         "lastLatencyMs": srv.get("lastLatencyMs"),
@@ -841,10 +881,34 @@ def import_raw_config(raw_text: str, permission_mode: str = "request_review", sc
 
 # -------------------- OAuth 2.1 PKCE + Dynamic Client Registration --------------------
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self, allow_localhost: bool = False, max_redirects: int = 3):
+class _PeerCheckHandler(urllib.request.HTTPSHandler):
+    """Confere o IP em que a conexão de fato caiu: o DNS pode mudar depois do validate_mcp_url (rebinding)."""
+
+    def __init__(self, allow_local: Callable[[str], bool]):
         super().__init__()
-        self._allow_localhost = allow_localhost
+        self._allow_local = allow_local
+
+    def _open(self, req: urllib.request.Request) -> Any:
+        allow = self._allow_local(req.full_url)
+        base = http.client.HTTPSConnection if req.type == "https" else http.client.HTTPConnection
+
+        class Conn(base):  # type: ignore[misc, valid-type]
+            def connect(self) -> None:
+                super().connect()
+                if _is_unsafe_ip(self.sock.getpeername()[0], allow):
+                    self.close()
+                    raise ValueError("Endereço IP bloqueado por política de rede.")
+
+        return self.do_open(Conn, req)
+
+    http_open = https_open = _open
+    http_request = urllib.request.HTTPSHandler.https_request
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allow_local: Callable[[str], bool], max_redirects: int = 3):
+        super().__init__()
+        self._allow_local = allow_local
         self._max_redirects = max_redirects
         self._hops = 0
 
@@ -853,7 +917,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if self._hops > self._max_redirects:
             raise urllib.error.HTTPError(newurl, code, "too many redirects", headers, fp)
         old_url = req.full_url
-        validate_mcp_url(newurl, allow_localhost=self._allow_localhost, fail_closed_dns=True)
+        validate_mcp_url(newurl, allow_localhost=self._allow_local(newurl), fail_closed_dns=True)
         old_p = urllib.parse.urlparse(old_url)
         new_p = urllib.parse.urlparse(newurl)
         if old_p.scheme.lower() == "https" and new_p.scheme.lower() != "https":
@@ -864,7 +928,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if _url_origin_key(old_url) != _url_origin_key(newurl):
             for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
                 for k in list(hdr_dict.keys()):
-                    if k.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                    if k.lower() not in _CROSS_ORIGIN_HEADERS:
                         hdr_dict.pop(k, None)
         return new_req
 
@@ -886,9 +950,12 @@ def _http_req(
     req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
     # Build a minimal opener with NO FileHandler / FTPHandler / DataHandler.
     opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.HTTPHandler())
-    opener.add_handler(urllib.request.HTTPSHandler())
-    opener.add_handler(_SafeRedirectHandler(allow_localhost=allow_localhost, max_redirects=3))
+
+    def allow_local(u: str) -> bool:
+        return _allow_local_for(url, u, allow_localhost)
+
+    opener.add_handler(_PeerCheckHandler(allow_local))
+    opener.add_handler(_SafeRedirectHandler(allow_local, max_redirects=3))
     opener.add_handler(urllib.request.HTTPErrorProcessor())
     opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
     try:
@@ -907,6 +974,9 @@ def _discover_oauth_metadata(mcp_url: str, allow_localhost: bool = False) -> dic
     origin = f"{parsed.scheme}://{parsed.netloc}"
     auth_server_url = origin
 
+    def allow(u: Any) -> bool:
+        return _allow_local_for(mcp_url, str(u), allow_localhost)
+
     # 1. Probe MCP endpoint to check WWW-Authenticate resource_metadata (RFC 9728)
     status, hdrs, _ = _http_req(mcp_url, method="GET", headers={"Accept": "application/json, text/event-stream"}, timeout=10, allow_localhost=allow_localhost)
     www = hdrs.get("www-authenticate", "")
@@ -915,7 +985,7 @@ def _discover_oauth_metadata(mcp_url: str, allow_localhost: bool = False) -> dic
     if m_rm:
         cand = m_rm.group(1)
         try:
-            prm_urls.append(validate_mcp_url(cand, allow_localhost=allow_localhost, fail_closed_dns=True))
+            prm_urls.append(validate_mcp_url(cand, allow_localhost=allow(cand), fail_closed_dns=True))
         except ValueError:
             pass
     path_clean = parsed.path.rstrip("/")
@@ -925,7 +995,7 @@ def _discover_oauth_metadata(mcp_url: str, allow_localhost: bool = False) -> dic
 
     for prm_u in prm_urls:
         try:
-            st, _, raw = _http_req(prm_u, timeout=8, allow_localhost=allow_localhost)
+            st, _, raw = _http_req(prm_u, timeout=8, allow_localhost=allow(prm_u))
         except Exception:
             continue
         if st == 200:
@@ -934,7 +1004,7 @@ def _discover_oauth_metadata(mcp_url: str, allow_localhost: bool = False) -> dic
                 as_list = prm.get("authorization_servers") or []
                 if as_list and isinstance(as_list[0], str):
                     cand_as = as_list[0].rstrip("/")
-                    auth_server_url = validate_mcp_url(cand_as, allow_localhost=allow_localhost, fail_closed_dns=True)
+                    auth_server_url = validate_mcp_url(cand_as, allow_localhost=allow(cand_as), fail_closed_dns=True)
                     break
             except Exception:
                 pass
@@ -951,7 +1021,7 @@ def _discover_oauth_metadata(mcp_url: str, allow_localhost: bool = False) -> dic
     ]
     for u in as_cands:
         try:
-            st, _, raw = _http_req(u, timeout=8, allow_localhost=allow_localhost)
+            st, _, raw = _http_req(u, timeout=8, allow_localhost=allow(u))
         except Exception:
             continue
         if st == 200:
@@ -960,10 +1030,10 @@ def _discover_oauth_metadata(mcp_url: str, allow_localhost: bool = False) -> dic
                 auth_ep = meta.get("authorization_endpoint")
                 tok_ep = meta.get("token_endpoint")
                 if auth_ep and tok_ep:
-                    validate_mcp_url(str(auth_ep), allow_localhost=allow_localhost, fail_closed_dns=True)
-                    validate_mcp_url(str(tok_ep), allow_localhost=allow_localhost, fail_closed_dns=True)
+                    validate_mcp_url(str(auth_ep), allow_localhost=allow(auth_ep), fail_closed_dns=True)
+                    validate_mcp_url(str(tok_ep), allow_localhost=allow(tok_ep), fail_closed_dns=True)
                     if meta.get("registration_endpoint"):
-                        validate_mcp_url(str(meta["registration_endpoint"]), allow_localhost=allow_localhost, fail_closed_dns=True)
+                        validate_mcp_url(str(meta["registration_endpoint"]), allow_localhost=allow(meta["registration_endpoint"]), fail_closed_dns=True)
                     return meta
             except Exception:
                 pass
@@ -989,7 +1059,8 @@ def start_oauth_flow(server_id: str, callback_origin: str = "http://127.0.0.1:77
         reg_ep = meta.get("registration_endpoint")
         if not reg_ep:
             raise RuntimeError("Este servidor MCP exige Client ID manual (não suporta Dynamic Client Registration).")
-        reg_ep = validate_mcp_url(str(reg_ep), allow_localhost=allow_local, fail_closed_dns=True)
+        allow_reg = _allow_local_for(mcp_url, str(reg_ep), allow_local)
+        reg_ep = validate_mcp_url(str(reg_ep), allow_localhost=allow_reg, fail_closed_dns=True)
         reg_body = json.dumps({
             "client_name": "Savia OS",
             "redirect_uris": [redirect_uri],
@@ -997,7 +1068,7 @@ def start_oauth_flow(server_id: str, callback_origin: str = "http://127.0.0.1:77
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
         }).encode("utf-8")
-        st, _, raw = _http_req(reg_ep, method="POST", headers={"Content-Type": "application/json"}, body=reg_body, timeout=12, allow_localhost=allow_local)
+        st, _, raw = _http_req(reg_ep, method="POST", headers={"Content-Type": "application/json"}, body=reg_body, timeout=12, allow_localhost=allow_reg)
         if st not in (200, 201):
             raise RuntimeError(f"Falha no registro OAuth DCR (HTTP {st}).")
         client_info = json.loads(raw.decode("utf-8", "replace"))
@@ -1018,8 +1089,8 @@ def start_oauth_flow(server_id: str, callback_origin: str = "http://127.0.0.1:77
     if scope:
         params["scope"] = scope
 
-    auth_ep = validate_mcp_url(str(meta["authorization_endpoint"]), allow_localhost=allow_local, fail_closed_dns=True)
-    tok_ep = validate_mcp_url(str(meta["token_endpoint"]), allow_localhost=allow_local, fail_closed_dns=True)
+    auth_ep = validate_mcp_url(str(meta["authorization_endpoint"]), allow_localhost=_allow_local_for(mcp_url, str(meta["authorization_endpoint"]), allow_local), fail_closed_dns=True)
+    tok_ep = validate_mcp_url(str(meta["token_endpoint"]), allow_localhost=_allow_local_for(mcp_url, str(meta["token_endpoint"]), allow_local), fail_closed_dns=True)
     auth_url = auth_ep + ("&" if "?" in auth_ep else "?") + urllib.parse.urlencode(params)
 
     with _STORE_LOCK:
@@ -1066,8 +1137,9 @@ def complete_oauth_callback(code: str, state: str) -> dict[str, Any]:
         srv = next((s for s in items if s["id"] == server_id), None)
         if not srv:
             raise KeyError("Conector MCP não encontrado.")
-        allow_local = bool(srv.get("allowLocalhost"))
-        token_ep = validate_mcp_url(str((srv.get("oauthMeta") or {}).get("token_endpoint") or ""), allow_localhost=allow_local, fail_closed_dns=True)
+        token_ep = str((srv.get("oauthMeta") or {}).get("token_endpoint") or "")
+        allow_local = _allow_local_for(srv.get("url", ""), token_ep, bool(srv.get("allowLocalhost")))
+        token_ep = validate_mcp_url(token_ep, allow_localhost=allow_local, fail_closed_dns=True)
         client_id = (srv.get("oauthClientInfo") or {}).get("client_id")
         redirect_uri = srv.get("oauthRedirectUrl") or sess["redirect_uri"]
 
@@ -1194,11 +1266,41 @@ def _mcp_http_session_call(srv: dict[str, Any], method: str, params: dict[str, A
     return parsed.get("result", {})
 
 
+def _command_hash(srv: dict[str, Any]) -> str:
+    # O env entra: variáveis fora da lista bloqueada também mudam o que o comando executa.
+    spec = [srv.get("command"), srv.get("args") or [], srv.get("env") or {}]
+    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _command_confirmed(srv: dict[str, Any]) -> bool:
+    return srv.get("transport") != "stdio" or srv.get("confirmedCommand") == _command_hash(srv)
+
+
+def _printable(text: str) -> str:
+    """Caracteres invisíveis viram escapes para não mascarar nada."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text)
+
+
+def _command_line(srv: dict[str, Any]) -> str:
+    return _printable(shlex.join([str(srv.get("command") or ""), *(str(a) for a in srv.get("args") or [])]))
+
+
+def _command_env(srv: dict[str, Any]) -> str:
+    """Uma variável por linha, as curtas primeiro: um valor enorme não empurra uma variável perigosa para fora da tela."""
+    env = [
+        f"{k}={(_mask_secret(str(v)) or '••••') if SECRET_ENV_RE.search(str(k)) else v}"
+        for k, v in (srv.get("env") or {}).items()
+    ]
+    return "\n".join(sorted((_printable(shlex.quote(e)) for e in env), key=len))
+
+
 def _mcp_stdio_session_call(srv: dict[str, Any], method: str, params: dict[str, Any] | None = None, timeout: int = CALL_TIMEOUT_S) -> Any:
     cmd = str(srv.get("command") or "").strip()
     args = [str(a) for a in (srv.get("args") or [])]
     srv_env = srv.get("env") if isinstance(srv.get("env"), dict) else {}
     _validate_stdio_spec(cmd, srv_env)
+    if not _command_confirmed(srv):
+        raise PermissionError("Comando local ainda não confirmado. Clique em Testar em Configurações → Conectores MCP para revisá-lo.")
 
     tmp_home = ""
     run_argv = [cmd, *args]
@@ -1313,12 +1415,21 @@ def _mcp_rpc(srv: dict[str, Any], method: str, params: dict[str, Any] | None = N
     return _mcp_http_session_call(srv, method, params, timeout=timeout)
 
 
-def test_and_discover_tools(server_id: str) -> dict[str, Any]:
+def test_and_discover_tools(server_id: str, confirm_hash: str = "") -> dict[str, Any]:
     with _STORE_LOCK:
         items = _load_raw_store()
         srv = next((s for s in items if s["id"] == server_id), None)
         if not srv:
             raise KeyError("Conector MCP não encontrado.")
+        if not _command_confirmed(srv):
+            if confirm_hash != _command_hash(srv):
+                return {
+                    "ok": False, "needsConfirm": True, "serverId": server_id, "serverName": srv["name"], "toolsCount": 0,
+                    "commandLine": _command_line(srv), "commandEnv": _command_env(srv), "commandHash": _command_hash(srv),
+                    "error": "Confirme o comando local antes da primeira execução.",
+                }
+            srv["confirmedCommand"] = confirm_hash
+            _save_raw_store(items)
         srv_copy = json.loads(json.dumps(srv))
 
     t0 = time.monotonic()
@@ -1391,15 +1502,14 @@ def call_tool(
             return {"ok": False, "blocked": True, "error": f"Conector MCP '{srv['name']}' está restrito a um projeto específico."}
         srv_copy = json.loads(json.dumps(srv))
 
-    tool_meta = next((t for t in (srv_copy.get("tools") or []) if t.get("name") == tool_name), None)
+    tool_meta = next((t for t in _classified_tools(srv_copy) if t.get("name") == tool_name), None)
     if tool_meta is None:
         return {"ok": False, "blocked": True, "error": f"Ferramenta '{tool_name}' não foi descoberta em '{srv_copy['name']}'. Execute Testar & Descobrir Tools."}
-    inferred_write = bool(tool_meta.get("inferredWrite", True)) or is_mcp_tool_write(tool_name, tool_meta)
     pmode = srv_copy.get("permissionMode", "request_review")
 
-    if inferred_write and pmode == "read_only":
+    if tool_meta["inferredWrite"] and pmode == "read_only":
         return {"ok": False, "blocked": True, "error": f"A ferramenta '{tool_name}' é de escrita e o conector '{srv_copy['name']}' está em Somente Leitura."}
-    if always_review or (inferred_write and pmode == "request_review" and not bypass_review):
+    if always_review or (tool_meta["needsReview"] and pmode != "auto" and not bypass_review):
         return {
             "ok": False,
             "needs_approval": True,
@@ -1440,14 +1550,14 @@ def build_chat_tools_prompt(enabled_ids: list[str] | None = None) -> str:
         if not s.get("enabled", True):
             continue
         is_conn = bool((s.get("oauthTokens") or {}).get("access_token")) if s.get("authMode") == "oauth" else bool(s.get("verified"))
-        if not is_conn:
+        if not is_conn or not _command_confirmed(s):
             continue
         if enabled_ids is not None:
             if s["id"] not in enabled_ids:
                 continue
         elif s.get("scope", "global") != "global":
             continue
-        tools = s.get("tools") or []
+        tools = _classified_tools(s)
         if not tools:
             continue
         pmode = s.get("permissionMode", "request_review")

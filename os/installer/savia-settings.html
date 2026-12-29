@@ -212,6 +212,14 @@
     textarea.mcp-code { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.48; resize: vertical; min-height: 92px; }
     .mcp-check { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); cursor: pointer; user-select: none; }
     .mcp-check input[type="checkbox"] { flex: 0; width: 15px; height: 15px; accent-color: #e55935; cursor: pointer; }
+    .mcp-cmd {
+      margin: auto; width: min(560px, calc(100vw - 32px)); padding: 18px; border-radius: 12px;
+      border: 1px solid var(--border-strong); background: var(--bg); color: var(--text);
+    }
+    .mcp-cmd::backdrop { background: rgba(0,0,0,0.45); }
+    .mcp-cmd form { display: flex; flex-direction: column; gap: 11px; }
+    .mcp-cmd pre { flex-shrink: 0; max-height: 30vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #mcp-cmd-env { max-height: 18vh; }
     details.mcp-adv { border-top: 1px solid var(--border); padding-top: 10px; }
     details.mcp-adv summary { cursor: pointer; font-size: 12.5px; font-weight: 500; color: var(--text-2); user-select: none; }
     details.mcp-adv[open] summary { margin-bottom: 11px; color: var(--text); }
@@ -268,6 +276,23 @@
     </aside>
     <main id="content" class="content"></main>
   </div>
+
+  <dialog id="mcp-cmd-dialog" class="mcp-cmd" aria-labelledby="mcp-cmd-title">
+    <form method="dialog">
+      <strong id="mcp-cmd-title">Executar este comando no seu computador?</strong>
+      <div class="muted">O conector abaixo roda um programa local com acesso aos seus arquivos. Só continue se você confia na origem dele.</div>
+      <div id="mcp-cmd-name" data-no-i18n></div>
+      <pre id="mcp-cmd-line" data-no-i18n tabindex="0"></pre>
+      <div id="mcp-cmd-env-box">
+        <div class="muted">Variáveis de ambiente</div>
+        <pre id="mcp-cmd-env" data-no-i18n tabindex="0"></pre>
+      </div>
+      <div class="row" style="justify-content:flex-end;">
+        <button class="btn" value="">Cancelar</button>
+        <button class="btn accent" value="run">Executar comando</button>
+      </div>
+    </form>
+  </dialog>
 
   <script>
     const VALID_TABS = ['ai', 'mcp', 'dock', 'containers', 'vpn', 'network', 'privacy', 'system'];
@@ -695,15 +720,29 @@
         mcpSetBanner('err', e.message || String(e));
       }
     }
-    async function mcpTestServer(serverId, keepBusy) {
+    function mcpConfirmCommand(serverName, commandLine, commandEnv) {
+      const dlg = document.getElementById('mcp-cmd-dialog');
+      document.getElementById('mcp-cmd-name').textContent = serverName;
+      document.getElementById('mcp-cmd-line').textContent = commandLine;
+      document.getElementById('mcp-cmd-env').textContent = commandEnv;
+      document.getElementById('mcp-cmd-env-box').hidden = !commandEnv;
+      dlg.returnValue = '';
+      dlg.showModal();
+      return new Promise(resolve => { dlg.onclose = () => resolve(dlg.returnValue === 'run'); });
+    }
+    async function mcpTestServer(serverId, keepBusy, confirmHash) {
       if (!keepBusy) { mcpBusyId = serverId; render(); }
       try {
         const res = await fetch('/api/mcp/test', {
           method: 'POST', headers: {'Content-Type':'application/json'},
-          body: JSON.stringify({ id: serverId }),
+          body: JSON.stringify({ id: serverId, confirmHash }),
         });
         const d = await res.json();
         if (d.servers) mcpData.servers = d.servers;
+        if (d.needsConfirm) {
+          if (await mcpConfirmCommand(d.serverName, d.commandLine, d.commandEnv)) await mcpTestServer(serverId, keepBusy, d.commandHash);
+          return;
+        }
         if (d.ok) {
           mcpSetBanner('ok', `${d.serverName || serverId} verificado: ${d.toolsCount} ferramenta(s) descoberta(s) em ${d.latencyMs || 0} ms.`);
         } else {
@@ -901,7 +940,7 @@
         const isW = !!t.inferredWrite;
         const badge = isW ? '<span class="pill warn">Escrita</span>' : '<span class="pill on">Leitura</span>';
         const reqProps = (t.inputSchema && Array.isArray(t.inputSchema.required)) ? t.inputSchema.required : [];
-        const canQuick = !isW && reqProps.length === 0;
+        const canQuick = (!t.needsReview || (srv.permissionMode === 'auto' && !isW)) && reqProps.length === 0;
         const testBtn = canQuick
           ? `<button class="btn sm" data-id="${esc(srv.id)}" data-arg="${esc(t.name)}" onclick="mcpRunToolQuick(this.dataset.id, this.dataset.arg)">Testar</button>`
           : '';
@@ -975,7 +1014,7 @@
         const busy = !!mcpBusyId;
         const permCards = [
           { id: 'read_only', title: 'Somente Leitura', sub: 'Só consulta e busca. Bloqueia qualquer alteração.' },
-          { id: 'request_review', title: 'Pedir Revisão', sub: 'Lê livremente e pede aprovação antes de criar ou alterar.' },
+          { id: 'request_review', title: 'Pedir Revisão', sub: 'Pede aprovação antes de criar ou alterar. Fora do catálogo, antes de usar qualquer ferramenta.' },
           { id: 'auto', title: 'Automático', sub: 'Executa leitura e escrita direto sem pedir confirmação.' },
         ].map(m => `
           <button type="button" class="mcp-mode-card ${d.permissionMode === m.id ? 'active' : ''}" onclick="mcpSetDraftPerm('${m.id}')">

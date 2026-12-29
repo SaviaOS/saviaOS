@@ -281,6 +281,10 @@ def test_external_content_from_an_earlier_turn_counts(ctx):
         loop(ctx, history, SEARCH + '[AÇÃO: mcp | srv1/list_items | {"q": 1}]')
     assert not ran and not calls, (ran, calls)
     assert len(pending(ctx)) == 4, pending(ctx)
+    # Custom connectors need review for every tool; "auto" leaves only the external-content gate.
+    store = ctx.mod.savia_mcp._load_raw_store()
+    store[0]["permissionMode"] = "auto"
+    ctx.mod.savia_mcp._save_raw_store(store)
     loop(ctx, [{"role": "assistant", "content": "x", "meta": {}}], '[AÇÃO: mcp | srv1/list_items | {"q": 1}]')
     assert len(calls) == 1, "a read with no external content still runs directly"
 
