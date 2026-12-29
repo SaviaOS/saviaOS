@@ -161,7 +161,7 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
-  sudo curl git ca-certificates openssh-server \
+  sudo curl git ca-certificates openssh-server polkitd pkexec lxpolkit \
   pipewire pipewire-audio wireplumber \
   bubblewrap podman python3 pandoc \
   swaybg labwc waybar foot wl-clipboard xdg-desktop-portal-wlr \
