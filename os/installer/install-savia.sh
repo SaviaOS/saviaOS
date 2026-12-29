@@ -32,9 +32,18 @@ if [[ -z "$TARGET_USER" ]]; then
   useradd -m -s /bin/bash savia
   echo "savia:savia" | chpasswd
   TARGET_USER="savia"
+  SAVIA_DEFAULT_PASSWORD=1
 fi
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 echo "==> Usuário alvo: ${TARGET_USER} (${TARGET_HOME})"
+
+# Senha pública savia/savia: nunca aceita via SSH, e a data 1970-01-02 faz o labwc/autostart pedir a troca.
+# Não use `chage -d 0`: o greetd 0.10.3 recusa o autologin de conta com senha expirada (tela preta).
+if [[ "${SAVIA_DEFAULT_PASSWORD:-}" == "1" ]]; then
+  mkdir -p /etc/ssh/sshd_config.d
+  printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' > /etc/ssh/sshd_config.d/10-savia-default-password.conf
+  chage -d 1970-01-02 "$TARGET_USER"
+fi
 
 # 3. Instala desktop Wayland (labwc), GTK4/WebKitGTK, áudio PipeWire, apps, rede/Wi-Fi e sandbox
 apt-get update -qq || true

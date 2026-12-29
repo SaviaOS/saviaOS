@@ -449,12 +449,13 @@ def test_static_security_invariants(mod) -> None:
     upd_txt = (REPO_DIR / "os/installer/savia-update").read_text(encoding="utf-8")
     assert 'SAVIAOS_ALLOW_UNSIGNED_OTA' in upd_txt, "savia-update deve exigir Ed25519 por padrão (fail-closed)"
 
-    # 3. Preseed automático de VM não instala ssh-server e expira senha inicial via chage -d 0
+    # 3. Preseed automático de VM não pede ssh-server e marca a senha pública (tratada em install-savia.sh)
     for pf in ("preseed-auto.cfg", "preseed.cfg"):
         ptxt = (REPO_DIR / "os/installer" / pf).read_text(encoding="utf-8")
         active_lines = "\n".join(ln for ln in ptxt.splitlines() if not ln.lstrip().startswith("#"))
         assert "ssh-server" not in active_lines, f"{pf} não deve instalar ssh-server por padrão"
-        assert "chage -d 0 savia" in active_lines, f"{pf} deve expirar senha inicial com chage -d 0 savia"
+        assert "SAVIA_DEFAULT_PASSWORD=1" in active_lines, f"{pf} deve marcar a senha inicial como pública"
+        assert "chage -d 0" not in active_lines, f"{pf}: senha expirada impede o autologin do greetd"
 
     # 4. _run_shell_in_bwrap falha fechado quando sandbox_bwrap=True e bwrap está ausente
     orig_find = mod.find_bin
@@ -465,7 +466,7 @@ def test_static_security_invariants(mod) -> None:
     finally:
         mod.find_bin = orig_find
 
-    print("[PASS] Invariantes de segurança: anti-XSS HTML, Ed25519 OTA obrigatório, preseed sem SSH/chage -d 0, shell_cmd bwrap fail-closed")
+    print("[PASS] Invariantes de segurança: anti-XSS HTML, Ed25519 OTA obrigatório, preseed sem SSH/senha pública marcada, shell_cmd bwrap fail-closed")
 
 
 def main() -> int:
