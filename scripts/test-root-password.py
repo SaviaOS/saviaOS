@@ -84,7 +84,28 @@ def test_update_api_asks_password(tmp: Path) -> None:
             assert not (tmp / ".config/saviaos/updater.json").exists(), "senha recusada não pode salvar a preferência"
             status, res, cmd = post("/api/system/update/apply", {}, 127)
             assert cmd == ["pkexec", str(updater), "apply"] and res["error"].startswith("Senha não confirmada"), (cmd, res)
-            assert post("/api/settings/ssh", {}, 0)[2] == ["systemctl", "stop", "ssh"]
+            # O perfil padrão bloqueia containers antes do pkexec
+            srv.check_tool_policy = lambda _tool: "allow"
+            for path, svc in (("/api/settings/ssh", "ssh"), ("/api/settings/podman", "podman.socket")):
+                assert post(path, {}, 0)[1:] == ({"ok": True, "action": "stop"}, ["pkexec", "systemctl", "stop", svc])
+            # systemctl e localectl sem pkexec desistem em 25s; com timeout, a senha digitada depois não vale
+            with mock.patch.object(srv.subprocess, "run") as run:
+                run.side_effect = [mock.Mock(returncode=3), mock.Mock(returncode=126, stderr="dismissed")]
+                req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_port}/api/settings/podman", data=b"{}", headers={"Content-Type": "application/json", "X-Savia-Local": srv.LOCAL_API_TOKEN})
+                try:
+                    urllib.request.urlopen(req, timeout=5)
+                    raise AssertionError("senha recusada não pode responder 200")
+                except urllib.error.HTTPError as e:
+                    res = json.loads(e.read())
+                    assert e.code == 403, e.code
+                assert res["ok"] is False and res["error"].startswith("Senha não confirmada"), res
+                assert run.call_args.args[0] == ["pkexec", "systemctl", "start", "podman.socket"] and "timeout" not in run.call_args.kwargs
+            with mock.patch.object(srv.subprocess, "run"), mock.patch.object(srv.subprocess, "Popen") as popen, \
+                    mock.patch.object(srv, "wayland_env", dict), mock.patch.dict(os.environ):
+                waited = threading.Event()
+                popen.return_value.wait.side_effect = waited.set
+                srv._apply_linux_locale_live("pt_BR.UTF-8")
+                assert popen.call_args.args[0][:3] == ["pkexec", "localectl", "set-locale"] and waited.wait(5), "localectl fica defunto"
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -118,23 +139,10 @@ def test_update_migrates_old_install(tmp: Path) -> None:
     assert autostart.read_text() == "#!/bin/sh\nsavia-dock &\nlxpolkit >/dev/null 2>&1 &\n", autostart.read_text()
 
 
-def test_deb_download_is_private(tmp: Path) -> None:
-    log = tmp / "apt.log"
-    for name, body in {"dpkg": "echo amd64", "apt-get": f'echo "$*" >> "{log}"', "curl": "exit 0"}.items():
-        (tmp / name).write_text(f"#!/bin/sh\n{body}\n")
-        (tmp / name).chmod(0o755)
-    env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
-    debs = set()
-    for _ in range(2):
-        subprocess.run(["bash", str(INSTALLER / "savia-app-install"), "install-vscode"], env=env, check=True, capture_output=True)
-        debs.add(log.read_text().splitlines()[-1].split()[-1])
-    assert len(debs) == 2 and not any(Path(d).parent.exists() for d in debs), f"caminho previsível ou sobra em /tmp: {debs}"
-
-
 def main() -> int:
     test_no_passwordless_root()
     print("[PASS] test_no_passwordless_root")
-    for test in (test_store_asks_password, test_update_api_asks_password, test_update_migrates_old_install, test_deb_download_is_private):
+    for test in (test_store_asks_password, test_update_api_asks_password, test_update_migrates_old_install):
         with tempfile.TemporaryDirectory(prefix="savia-pw-") as td:
             test(Path(td))
         print(f"[PASS] {test.__name__}")

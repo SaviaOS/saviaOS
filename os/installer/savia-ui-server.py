@@ -872,12 +872,13 @@ def _apply_linux_locale_live(norm: str) -> None:
     except Exception:
         pass
     try:
-        # Sem esperar: o localectl pede a senha pelo polkit, e a UI troca de idioma antes disso
-        subprocess.Popen(
-            ["localectl", "set-locale", f"LANG={norm}", f"LC_MESSAGES={norm}"],
+        # Sem esperar a senha: a UI troca de idioma antes disso
+        proc = subprocess.Popen(
+            ["pkexec", "localectl", "set-locale", f"LANG={norm}", f"LC_MESSAGES={norm}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        threading.Thread(target=proc.wait, daemon=True).start()
     except Exception:
         pass
     try:
@@ -7430,7 +7431,7 @@ class Handler(BaseHTTPRequestHandler):
             updater = Path("/usr/local/bin/savia-update")
             if updater.exists():
                 try:
-                    proc = subprocess.run(["pkexec", str(updater), "config", "--auto", "true" if auto_upd else "false", *(["--channel", new_channel] if new_channel else [])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+                    proc = subprocess.run(["pkexec", str(updater), "config", "--auto", "true" if auto_upd else "false", *(["--channel", new_channel] if new_channel else [])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     err = "" if proc.returncode == 0 else savia_store.pkexec_error(proc.returncode) or "Não foi possível salvar a preferência."
                 except Exception as e:
                     err = str(e)
@@ -7449,7 +7450,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": "savia-update não instalado."})
                 return
             try:
-                proc = subprocess.run(["pkexec", str(updater), "apply"], capture_output=True, text=True, timeout=600)
+                proc = subprocess.run(["pkexec", str(updater), "apply"], capture_output=True, text=True)
                 raw = proc.stdout.strip()
                 res = json.loads(raw) if raw else {"ok": False, "error": savia_store.pkexec_error(proc.returncode) or (proc.stderr or "").strip() or "Execute `sudo savia-update apply` no terminal."}
                 self._json(200 if res.get("ok") else 500, res)
@@ -7551,9 +7552,10 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 active = subprocess.run(["systemctl", "is-active", "--quiet", svc], timeout=5).returncode == 0
                 action = "stop" if active else "start"
-                res = subprocess.run(["systemctl", action, svc], capture_output=True, text=True)
+                # pkexec e não systemctl direto: o systemctl desiste em 25s, com a janela de senha ainda aberta
+                res = subprocess.run(["pkexec", "systemctl", action, svc], capture_output=True, text=True)
                 if res.returncode != 0:
-                    self._json(403, {"ok": False, "action": action, "error": (res.stderr or "").strip() or "Permissão sudo não configurada para systemctl."})
+                    self._json(403, {"ok": False, "action": action, "error": savia_store.pkexec_error(res.returncode) or (res.stderr or "").strip() or f"Falha ao executar systemctl {action} {svc}."})
                     return
                 self._json(200, {"ok": True, "action": action})
             except subprocess.TimeoutExpired:
