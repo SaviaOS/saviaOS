@@ -7874,7 +7874,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/mcp/test":
             try:
-                res = savia_mcp.test_and_discover_tools(str(data.get("id") or ""))
+                res = savia_mcp.test_and_discover_tools(str(data.get("id") or ""), str(data.get("confirmHash") or ""))
                 self._json(200, {**res, "servers": savia_mcp.list_servers()})
             except Exception as e:
                 self._json(400, {"ok": False, "error": str(e)})
