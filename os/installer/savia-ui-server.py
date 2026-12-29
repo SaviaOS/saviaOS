@@ -4481,6 +4481,7 @@ def decide_approval(approval_id: str, decision: str, edited_body: str = None) ->
     finally:
         if item["status"] == "executing":  # raised midway: the effect is unknown, so no automatic retry
             item["status"] = "error"
+            log_audit("Usuário", item.get("kind", "approval"), f"Falhou durante a execução: {approval_id}", "ERRO")
         with STATE_LOCK:
             save_approvals([item if a["id"] == approval_id else a for a in load_approvals()])
 
