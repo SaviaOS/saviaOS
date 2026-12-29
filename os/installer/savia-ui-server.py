@@ -6928,7 +6928,7 @@ class Handler(BaseHTTPRequestHandler):
             updater = Path("/usr/local/bin/savia-update")
             if updater.exists():
                 try:
-                    subprocess.run(["sudo", "-n", str(updater), "config", "--auto", "true" if auto_upd else "false"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                    subprocess.run(["sudo", "-n", str(updater), "config", "--auto", "true" if auto_upd else "false", *(["--channel", channel] if channel in ("stable", "beta") else [])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
                 except Exception:
                     pass
             self._json(200, {"ok": True, "auto_update": auto_upd, "channel": channel})
