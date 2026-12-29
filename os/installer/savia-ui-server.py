@@ -8149,7 +8149,7 @@ if __name__ == "__main__":
         threading.Thread(target=_agent_scheduler_loop, daemon=True).start()
         threading.Thread(target=_audio_rules_watcher, daemon=True).start()
         # Logo após o OTA de uma versão antiga: usa a regra sudoers uma última vez para o savia-update removê-la e instalar o polkit
-        if not shutil.which("pkexec") and shutil.which("sudo") and Path("/usr/local/bin/savia-update").exists():
+        if not (shutil.which("pkexec") and shutil.which("lxpolkit")) and shutil.which("sudo") and Path("/usr/local/bin/savia-update").exists():
             subprocess.Popen(["sudo", "-n", "/usr/local/bin/savia-update", "apply", "--auto"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         local_host = os.environ.get("SAVIAOS_LOCAL_HOST", "127.0.0.1")
         local_port = int(os.environ.get("SAVIAOS_PORT", "7777"))
