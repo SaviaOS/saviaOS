@@ -268,11 +268,12 @@
 
       if (ACTIVE_CAT === "installed") {
         const list = INSTALLED_DESKTOP.filter(x => !q || x.name.toLowerCase().includes(q) || (x.comment || "").toLowerCase().includes(q));
+        window._storeInstalled = list;
         if (!list.length) {
           grid.innerHTML = `<div style="color:var(--text-2)">Nenhum aplicativo instalado encontrado para este filtro.</div>`;
           return;
         }
-        grid.innerHTML = list.map(a => `
+        grid.innerHTML = list.map((a, idx) => `
           <div class="card">
             <div class="card-top">
               ${renderIconBox(a)}
@@ -284,7 +285,7 @@
             <div class="app-desc">${esc(a.comment || "Aplicativo instalado no sistema.")}</div>
             <div class="card-actions">
               <span class="pill ok">Instalado ✓</span>
-              <button class="btn primary" onclick="launchApp('', '${esc(a.id)}')">Abrir ↗</button>
+              <button class="btn primary" onclick="launchInstalledByIdx(${idx})">Abrir ↗</button>
             </div>
           </div>
         `).join("");
@@ -300,7 +301,8 @@
           grid.innerHTML = `<div style="color:var(--text-2)">Nenhum pacote APT encontrado para "${esc(q)}".</div>`;
           return;
         }
-        grid.innerHTML = APT_RESULTS.map(p => `
+        window._storeApt = APT_RESULTS;
+        grid.innerHTML = APT_RESULTS.map((p, idx) => `
           <div class="card">
             <div class="card-top">
               ${renderIconBox({ name: p.pkg, accent: "#334155", glyph: "APT" })}
@@ -313,8 +315,8 @@
             <div class="card-actions">
               <span class="pill ${p.installed ? "ok" : ""}">${p.installed ? "Instalado ✓" : "APT"}</span>
               ${p.installed
-                ? `<button class="btn danger" ${busy ? "disabled" : ""} onclick="storeAction('remove', '${esc(p.id)}')">Remover</button>`
-                : `<button class="btn primary" ${busy ? "disabled" : ""} onclick="storeAction('install', '${esc(p.id)}')">Instalar</button>`}
+                ? `<button class="btn danger" ${busy ? "disabled" : ""} onclick="storeAptActionByIdx('remove', ${idx})">Remover</button>`
+                : `<button class="btn primary" ${busy ? "disabled" : ""} onclick="storeAptActionByIdx('install', ${idx})">Instalar</button>`}
             </div>
           </div>
         `).join("");
@@ -327,11 +329,12 @@
         if (q) return a.name.toLowerCase().includes(q) || a.desc.toLowerCase().includes(q) || a.id.includes(q);
         return true;
       });
+      window._storeCatalog = list;
       if (!list.length) {
         grid.innerHTML = `<div style="color:var(--text-2)">Nenhum app padrão encontrado. Tente a aba <strong>Buscar no APT</strong> à esquerda!</div>`;
         return;
       }
-      grid.innerHTML = list.map(a => `
+      grid.innerHTML = list.map((a, idx) => `
         <div class="card">
           <div class="card-top">
             ${renderIconBox(a)}
@@ -345,14 +348,19 @@
             <span class="pill ${a.installed ? "ok" : ""}">${a.installed ? "Instalado ✓" : "Disponível"}</span>
             <div style="display:flex;gap:6px;">
               ${a.installed
-                ? `<button class="btn primary" onclick="launchApp('${esc(a.id)}', '')">Abrir ↗</button>
-                   <button class="btn danger" ${busy ? "disabled" : ""} onclick="storeAction('remove', '${esc(a.id)}')">Remover</button>`
-                : `<button class="btn primary" ${busy ? "disabled" : ""} onclick="storeAction('install', '${esc(a.id)}')">Instalar</button>`}
+                ? `<button class="btn primary" onclick="launchCatalogByIdx(${idx})">Abrir ↗</button>
+                   <button class="btn danger" ${busy ? "disabled" : ""} onclick="storeCatalogActionByIdx('remove', ${idx})">Remover</button>`
+                : `<button class="btn primary" ${busy ? "disabled" : ""} onclick="storeCatalogActionByIdx('install', ${idx})">Instalar</button>`}
             </div>
           </div>
         </div>
       `).join("");
     }
+
+    function launchInstalledByIdx(idx) { const a = (window._storeInstalled || [])[idx]; if (a) launchApp('', a.id); }
+    function storeAptActionByIdx(act, idx) { const p = (window._storeApt || [])[idx]; if (p) storeAction(act, p.id); }
+    function launchCatalogByIdx(idx) { const a = (window._storeCatalog || [])[idx]; if (a) launchApp(a.id, ''); }
+    function storeCatalogActionByIdx(act, idx) { const a = (window._storeCatalog || [])[idx]; if (a) storeAction(act, a.id); }
 
     function updateJobBanner(jobs) {
       const running = (jobs || []).find(j => j.status === "running") || null;

@@ -1102,10 +1102,17 @@ class EventsPopover(Gtk.Window):
         def worker():
             reply = ""
             try:
+                hdrs = {"Content-Type": "application/json"}
+                try:
+                    lt = (Path.home() / ".config/saviaos/local_token").read_text(encoding="utf-8").strip()
+                    if lt:
+                        hdrs["X-Savia-Local"] = lt
+                except Exception:
+                    pass
                 req = urllib.request.Request(
                     "http://127.0.0.1:7777/api/inbox/quick-reply",
                     data=json.dumps({"text": raw}, ensure_ascii=False).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers=hdrs,
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=30) as r:
@@ -1720,10 +1727,17 @@ class AiosTopBar(Gtk.Window):
 
     def _post_api(self, ep: str, payload: dict) -> None:
         try:
+            hdrs = {"Content-Type": "application/json"}
+            try:
+                lt = (Path.home() / ".config/saviaos/local_token").read_text(encoding="utf-8").strip()
+                if lt:
+                    hdrs["X-Savia-Local"] = lt
+            except Exception:
+                pass
             req = urllib.request.Request(
                 f"http://127.0.0.1:7777{ep}",
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=hdrs,
                 method="POST",
             )
             urllib.request.urlopen(req, timeout=1.0).read()

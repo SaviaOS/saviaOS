@@ -437,7 +437,8 @@
         return;
       }
 
-      document.getElementById('content').innerHTML = flashHtml + msgs.map(m => {
+      window._renderedInboxMsgs = msgs;
+      document.getElementById('content').innerHTML = flashHtml + msgs.map((m, idx) => {
         const ch = chMap[m.channel] || { label: m.channel, color: '#f4a158' };
         const ct = m.contact || {};
         const curPolicy = ct.policy || m.policy || 'semi';
@@ -457,7 +458,7 @@
                 ${m.status === 'approved' ? '<span class="pill ok">Aprovada</span>' : ''}
               </div>
               <div class="act-group">
-                <select onchange="quickSetPolicy('${esc(m.contact_id)}', this.value)" style="padding:4px 8px;font-size:11.5px;">
+                <select onchange="quickSetPolicyByIdx(${idx}, this.value)" style="padding:4px 8px;font-size:11.5px;">
                   <option value="semi" ${curPolicy === 'semi' ? 'selected' : ''}>Semi-automático</option>
                   <option value="auto" ${curPolicy === 'auto' ? 'selected' : ''}>Automático</option>
                   <option value="ignore" ${curPolicy === 'ignore' ? 'selected' : ''}>Ignorar</option>
@@ -479,12 +480,12 @@
             <div class="card-actions">
               <div class="act-group">
                 <input id="inst-${esc(m.id)}" placeholder="Ajuste (ex: mais curto, pedir pra amanhã)..." style="width:240px;" />
-                <button class="btn sm" onclick="regenMsg('${esc(m.id)}')">Regerar</button>
-                <button class="btn sm" onclick="openContactEditor('${esc(m.contact_id)}')">Editar Contato</button>
+                <button class="btn sm" onclick="regenMsgByIdx(${idx})">Regerar</button>
+                <button class="btn sm" onclick="openMsgContactByIdx(${idx})">Editar Contato</button>
               </div>
               <div class="act-group">
-                ${m.status === 'pending' ? `<button class="btn sm" onclick="dismissMsg('${esc(m.id)}')">Ignorar</button>` : ''}
-                <button class="btn sm primary" onclick="approveMsg('${esc(m.id)}', 'copy_focus')">Aprovar &amp; Copiar + Focar App</button>
+                ${m.status === 'pending' ? `<button class="btn sm" onclick="dismissMsgByIdx(${idx})">Ignorar</button>` : ''}
+                <button class="btn sm primary" onclick="approveMsgByIdx(${idx}, 'copy_focus')">Aprovar &amp; Copiar + Focar App</button>
               </div>
             </div>
           </div>`;
@@ -550,7 +551,7 @@
                 </div>
               </div>` : ''}
             <div class="card-actions">
-              <div>${ct.id ? `<button class="btn sm danger" onclick="deleteContactById('${esc(ct.id)}')">Remover</button>` : ''}</div>
+              <div>${ct.id ? `<button class="btn sm danger" onclick="deleteEditingContact()">Remover</button>` : ''}</div>
               <div class="act-group">
                 <button class="btn sm" onclick="editingContact=null;renderContactsView()">Cancelar</button>
                 <button class="btn sm primary" onclick="saveContactForm()">Salvar Contato</button>
@@ -566,9 +567,10 @@
         return `${c.name} ${c.handle || ''} ${c.role_tag || ''} ${c.notes || ''}`.toLowerCase().includes(q);
       });
 
+      window._renderedInboxContacts = list;
       const listHtml = !list.length
         ? `<div class="empty"><strong>Nenhum contato cadastrado ainda</strong><div class="muted">Assim que chegar uma notificação de WhatsApp, Slack, Gmail ou Instagram, o remetente aparece aqui automaticamente.</div></div>`
-        : list.map(c => {
+        : list.map((c, cidx) => {
             const ch = chMap[c.channel] || { label: c.channel, color: '#f4a158' };
             return `
               <div class="card">
@@ -582,7 +584,7 @@
                   </div>
                   <div class="act-group">
                     <span class="muted">${c.message_count || 0} msgs</span>
-                    <button class="btn sm" onclick="openContactEditor('${esc(c.id)}')">Editar</button>
+                    <button class="btn sm" onclick="openContactByIdx(${cidx})">Editar</button>
                   </div>
                 </div>
                 ${c.notes ? `<div class="muted" data-no-i18n>${esc(c.notes)}</div>` : ''}
@@ -591,6 +593,14 @@
 
       document.getElementById('content').innerHTML = flashHtml + editorHtml + listHtml;
     }
+
+    function quickSetPolicyByIdx(idx, val) { const m = (window._renderedInboxMsgs || [])[idx]; if (m) quickSetPolicy(m.contact_id, val); }
+    function regenMsgByIdx(idx) { const m = (window._renderedInboxMsgs || [])[idx]; if (m) regenMsg(m.id); }
+    function openMsgContactByIdx(idx) { const m = (window._renderedInboxMsgs || [])[idx]; if (m) openContactEditor(m.contact_id); }
+    function dismissMsgByIdx(idx) { const m = (window._renderedInboxMsgs || [])[idx]; if (m) dismissMsg(m.id); }
+    function approveMsgByIdx(idx, act) { const m = (window._renderedInboxMsgs || [])[idx]; if (m) approveMsg(m.id, act); }
+    function openContactByIdx(idx) { const c = (window._renderedInboxContacts || [])[idx]; if (c) openContactEditor(c.id); }
+    function deleteEditingContact() { if (editingContact && editingContact.id) deleteContactById(editingContact.id); }
 
     function render() {
       renderSidebar();

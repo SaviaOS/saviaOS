@@ -174,7 +174,72 @@ def test_live_dual_listener_and_fail_closed() -> None:
                     time.sleep(0.15)
             assert ready, "UI local 127.0.0.1 não subiu"
 
-            # 1. Por padrão, porta Mesh TLS NÃO está aberta (opt-in!)
+            # 1. Token local 0600 gerado automaticamente + bloqueio de Origin: null, CSRF, DNS rebinding e sem token!
+            local_tok_file = tmp_home / ".config/saviaos/local_token"
+            assert local_tok_file.is_file(), "local_token não foi criado no startup"
+            assert (os.stat(local_tok_file).st_mode & 0o777) == 0o600, "local_token precisa ser chmod 600"
+            local_tok = local_tok_file.read_text(encoding="utf-8").strip()
+            assert len(local_tok) >= 32
+            local_hdrs = {"X-Savia-Local": local_tok}
+
+            # 1a. POST /api/* SEM X-Savia-Local -> 403
+            c_no_lt, _ = http_req(f"http://127.0.0.1:{ui_port}/api/settings/mesh", method="POST", payload={"share_compute": True})
+            assert c_no_lt == 403, f"POST sem X-Savia-Local deveria retornar 403, veio {c_no_lt}"
+
+            # 1b. POST /api/* com Origin: null (ataque <iframe sandbox>) -> 403 mesmo com token!
+            c_null, _ = http_req(
+                f"http://127.0.0.1:{ui_port}/api/settings/mesh",
+                method="POST",
+                payload={"share_compute": True},
+                headers={**local_hdrs, "Origin": "null"},
+            )
+            assert c_null == 403, f"POST com Origin: null deveria retornar 403, veio {c_null}"
+
+            # 1c. POST /api/* com Origin externo ou Sec-Fetch-Site: cross-site -> 403
+            c_xorg, _ = http_req(
+                f"http://127.0.0.1:{ui_port}/api/settings/mesh",
+                method="POST",
+                payload={"share_compute": True},
+                headers={**local_hdrs, "Origin": "https://evil.example"},
+            )
+            assert c_xorg == 403, f"POST cross-origin deveria retornar 403, veio {c_xorg}"
+            c_xsfs, _ = http_req(
+                f"http://127.0.0.1:{ui_port}/api/settings/mesh",
+                method="POST",
+                payload={"share_compute": True},
+                headers={**local_hdrs, "Sec-Fetch-Site": "cross-site"},
+            )
+            assert c_xsfs == 403, f"POST cross-site deveria retornar 403, veio {c_xsfs}"
+
+            # 1d. POST /api/* com Content-Type: text/plain (form/no-cors) -> 415
+            req_plain = urllib.request.Request(
+                f"http://127.0.0.1:{ui_port}/api/settings/mesh",
+                data=b'{"share_compute":true}',
+                headers={"Content-Type": "text/plain", **local_hdrs},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_plain, timeout=4)
+                raise AssertionError("POST text/plain deveria ser rejeitado com 415")
+            except urllib.error.HTTPError as e_ct:
+                assert e_ct.code == 415, f"Esperado 415 para text/plain, veio {e_ct.code}"
+
+            # 1e. Anti-DNS rebinding: Host: evil.example -> 403
+            c_host, _ = http_req(f"http://127.0.0.1:{ui_port}/api/status", headers={"Host": "evil.example:7777"})
+            assert c_host == 403, f"Host inválido deveria retornar 403, veio {c_host}"
+
+            # 1f. /api/files/raw bloqueia local_token!
+            c_raw_lt, _ = http_req(f"http://127.0.0.1:{ui_port}/api/files/raw?path={local_tok_file}")
+            assert c_raw_lt == 403, f"/api/files/raw deveria bloquear local_token, veio {c_raw_lt}"
+
+            # 1g. HTML servido injeta X-Savia-Local e headers X-Frame-Options: DENY / nosniff
+            with urllib.request.urlopen(f"http://127.0.0.1:{ui_port}/", timeout=4) as r_html:
+                html_body = r_html.read().decode("utf-8", "replace")
+                assert "X-Savia-Local" in html_body and local_tok in html_body
+                assert (r_html.headers.get("X-Frame-Options") or "").upper() == "DENY"
+                assert (r_html.headers.get("X-Content-Type-Options") or "").lower() == "nosniff"
+
+            # 1h. Por padrão, porta Mesh TLS NÃO está aberta (opt-in!)
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(0.3)
                 assert s.connect_ex(("127.0.0.1", mesh_port)) != 0, "Porta Mesh não deveria estar aberta com share_compute=False"
@@ -195,6 +260,7 @@ def test_live_dual_listener_and_fail_closed() -> None:
                 f"http://127.0.0.1:{ui_port}/api/settings/mesh",
                 method="POST",
                 payload={"share_compute": True, "cluster_token": tok, "mesh_port": mesh_port},
+                headers=local_hdrs,
             )
             assert c_set == 200 and b_set.get("ok"), f"Falha ao ativar Mesh: {b_set}"
             assert b_set["mesh_tls"]["active"] is True, f"Listener Mesh TLS deveria estar ativo: {b_set['mesh_tls']}"
@@ -235,18 +301,20 @@ def test_live_dual_listener_and_fail_closed() -> None:
             assert c_raw == 403, f"/api/files/raw deveria bloquear mesh.json, veio {c_raw}"
 
             # Convite 1-clique + Pareamento + Remoção de Peer + Desligar share_compute fecha porta TLS!
-            c_inv, b_inv = http_req(f"http://127.0.0.1:{ui_port}/api/settings/mesh/invite", method="POST", payload={})
+            c_inv, b_inv = http_req(f"http://127.0.0.1:{ui_port}/api/settings/mesh/invite", method="POST", payload={}, headers=local_hdrs)
             assert c_inv == 200 and b_inv.get("invite", "").startswith("savia-peer://")
             c_pair, b_pair = http_req(
                 f"http://127.0.0.1:{ui_port}/api/settings/mesh",
                 method="POST",
                 payload={"pair_invite": "savia-peer://[2804:14d::9]:7778#sha256=" + "a" * 64 + "&node_id=savia-remote99"},
+                headers=local_hdrs,
             )
             assert c_pair == 200 and "[2804:14d::9]:7778" in b_pair["mesh"]["manual_peers"]
             c_rem, b_rem = http_req(
                 f"http://127.0.0.1:{ui_port}/api/settings/mesh",
                 method="POST",
                 payload={"remove_peer": "[2804:14d::9]:7778"},
+                headers=local_hdrs,
             )
             assert c_rem == 200 and "[2804:14d::9]:7778" not in b_rem["mesh"]["manual_peers"]
 
@@ -255,12 +323,14 @@ def test_live_dual_listener_and_fail_closed() -> None:
                 f"http://127.0.0.1:{ui_port}/api/settings/mesh",
                 method="POST",
                 payload={"rpc_bind_host": "0.0.0.0"},
+                headers=local_hdrs,
             )
             assert c_rpc_bad == 400, f"rpc_bind_host=0.0.0.0 deveria retornar 400, veio {c_rpc_bad}"
             c_rpc_ok, b_rpc_ok = http_req(
                 f"http://127.0.0.1:{ui_port}/api/settings/mesh",
                 method="POST",
                 payload={"rpc_bind_host": "127.0.0.1", "rpc_worker_enabled": False},
+                headers=local_hdrs,
             )
             assert c_rpc_ok == 200 and b_rpc_ok["mesh"]["rpc_bind_host"] == "127.0.0.1"
 
@@ -269,6 +339,7 @@ def test_live_dual_listener_and_fail_closed() -> None:
                 f"http://127.0.0.1:{ui_port}/api/settings/mesh",
                 method="POST",
                 payload={"share_compute": False},
+                headers=local_hdrs,
             )
             assert c_off == 200 and b_off["mesh_tls"]["active"] is False
             time.sleep(0.2)
@@ -353,10 +424,55 @@ def test_live_vps_node_only_compat_and_anti_mitm() -> None:
                 proc.kill()
 
 
+def test_static_security_invariants(mod) -> None:
+    """Garante ausência de regressão nos 7 achados de auditoria: XSS em HTMLs, OTA Ed25519, preseed-auto e shell bwrap."""
+    import re as _re
+
+    # 1. Nenhum HTML pode interpolar caminhos de arquivo, títulos de janela, nomes de processo ou ids de contato em onclick/onchange
+    forbidden_xss_patterns = [
+        r"on(click|dblclick|contextmenu|change)=[\"'][^\"']*\$\{esc\((it|item)\.(path|name)\)\}",
+        r"on(click|dblclick|contextmenu|change)=[\"'][^\"']*\$\{JSON\.stringify\((w|p)\.(title|app_id|name)\)\}",
+        r"on(click|dblclick|contextmenu|change)=[\"'][^\"']*\$\{esc\(art\.(path|filename)\)\}",
+        r"on(click|dblclick|contextmenu|change)=[\"'][^\"']*\$\{esc\((m|c|ct)\.(id|contact_id)\)\}",
+        r'onclick="\$\{it\.fn\}"',
+    ]
+    for html_f in sorted((REPO_DIR / "os/installer").glob("savia-*.html")):
+        txt = html_f.read_text(encoding="utf-8")
+        for pat in forbidden_xss_patterns:
+            assert not _re.search(pat, txt), f"Possível XSS em {html_f.name}: padrão proibido {pat}"
+
+    # 2. Chave pública Ed25519 de release presente e válida + savia-update fail-closed por padrão
+    pub_file = REPO_DIR / "os/keys/saviaos-release.pub"
+    assert pub_file.is_file(), "os/keys/saviaos-release.pub ausente"
+    r_pub = subprocess.run(["openssl", "pkey", "-pubin", "-in", str(pub_file), "-text", "-noout"], capture_output=True, text=True)
+    assert r_pub.returncode == 0 and "ED25519" in (r_pub.stdout + r_pub.stderr).upper(), f"Chave Ed25519 inválida: {r_pub.stderr}"
+    upd_txt = (REPO_DIR / "os/installer/savia-update").read_text(encoding="utf-8")
+    assert 'SAVIAOS_ALLOW_UNSIGNED_OTA' in upd_txt, "savia-update deve exigir Ed25519 por padrão (fail-closed)"
+
+    # 3. Preseed automático de VM não instala ssh-server e expira senha inicial via chage -d 0
+    for pf in ("preseed-auto.cfg", "preseed.cfg"):
+        ptxt = (REPO_DIR / "os/installer" / pf).read_text(encoding="utf-8")
+        active_lines = "\n".join(ln for ln in ptxt.splitlines() if not ln.lstrip().startswith("#"))
+        assert "ssh-server" not in active_lines, f"{pf} não deve instalar ssh-server por padrão"
+        assert "chage -d 0 savia" in active_lines, f"{pf} deve expirar senha inicial com chage -d 0 savia"
+
+    # 4. _run_shell_in_bwrap falha fechado quando sandbox_bwrap=True e bwrap está ausente
+    orig_find = mod.find_bin
+    try:
+        mod.find_bin = lambda name: None if name == "bwrap" else orig_find(name)
+        ok_b, msg_b = mod._run_shell_in_bwrap("echo test", perms={"sandbox_bwrap": True, "block_destructive": False})
+        assert not ok_b and "bwrap" in msg_b.lower(), f"_run_shell_in_bwrap deveria falhar fechado sem bwrap: {(ok_b, msg_b)}"
+    finally:
+        mod.find_bin = orig_find
+
+    print("[PASS] Invariantes de segurança: anti-XSS HTML, Ed25519 OTA obrigatório, preseed sem SSH/chage -d 0, shell_cmd bwrap fail-closed")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="savia-p2p-unit-") as td:
         mod = load_server_module(Path(td))
         test_unit_helpers(mod, Path(td))
+        test_static_security_invariants(mod)
     test_live_dual_listener_and_fail_closed()
     test_live_vps_node_only_compat_and_anti_mitm()
     print("ALL P2P DESKTOP SECURITY TESTS PASSED")

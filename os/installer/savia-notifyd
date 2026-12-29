@@ -158,10 +158,17 @@ def _reply_btn_label() -> str:
 
 def _forward_to_inbox(payload: dict) -> None:
     try:
+        hdrs = {"Content-Type": "application/json"}
+        try:
+            lt = (Path.home() / ".config/saviaos/local_token").read_text(encoding="utf-8").strip()
+            if lt:
+                hdrs["X-Savia-Local"] = lt
+        except Exception:
+            pass
         req = urllib.request.Request(
             INGEST_URL,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=hdrs,
             method="POST",
         )
         urllib.request.urlopen(req, timeout=2.0).read()

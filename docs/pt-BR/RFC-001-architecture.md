@@ -6,7 +6,7 @@
 
 - **Status:** Draft / v0.1
 - **Foco inicial:** Uso pessoal (desktop leve + desenvolvimento + uso diário), com perfil `enterprise` ativável na instalação/imagem.
-- **Base Linux:** Debian Minimal (via `mkosi`, zero Snap, zero legado Ubuntu).
+- **Base Linux:** Debian 13 Minimal (ISOs oficiais geradas por `os/installer/build-iso.sh` via `xorriso` + `cpio`, zero Snap, zero legado Ubuntu; `os/mkosi.conf` é perfil experimental opcional).
 - **Núcleo:** Rust (`std`-first, daemon/shell leve + isolamento nativo Linux).
 
 ---
@@ -17,7 +17,7 @@ Sistemas desktop tradicionais foram desenhados em torno de dezenas de apps isola
 
 O **SaviaOS** resolve isso com uma arquitetura aberta em duas frentes:
 
-1. **Base Linux mínima e limpa:** Debian Minimal reproduzível via `mkosi`, áudio moderno (`PipeWire`), Wayland leve, apps isolados via `Flatpak` e ambientes dev via `Podman`/`Distrobox`.
+1. **Base Linux mínima e limpa:** Debian 13 Minimal (`build-iso.sh` sobre Debian netinst), áudio moderno (`PipeWire`), Wayland leve (`labwc`), ferramentas isoladas em `bwrap`, apps via Debian nativo/Flatpak e ambientes dev via `Podman`/`Distrobox`.
 2. **Cérebro Híbrido (1 Motor Local Free + 3 Aberturas Nativas):**
    - **Motor Local Free (padrão):** roda localmente (`ollama` / `llama.cpp`), custo zero, offline, privado — cuida do dia a dia do OS e evolui por memória local + skills/playbooks verificados + rede open-source.
    - **3 Aberturas Nativas (BYO Official CLI):** slots de primeira classe para **Antigravity (`agy`)**, **Codex (`codex`)** e **Claude Code (`claude`)**. O usuário autentica diretamente os CLIs oficiais que já utiliza; o OS apenas expõe MCPs e sandbox com segurança uniforme.
@@ -41,7 +41,7 @@ O **SaviaOS** resolve isso com uma arquitetura aberta em duas frentes:
 │    UID/GID por role, systemd hardening, namespaces, Landlock,      │
 │    seccomp, Polkit (confirmação humana em ações críticas)          │
 ├────────────────────────────────────────────────────────────────────┤
-│ 1. Base Debian Minimal (mkosi)                                     │
+│ 1. Base Debian 13 Minimal (build-iso.sh · xorriso/cpio)            │
 │    Kernel Linux LTS, systemd, PipeWire, Wayland, Flatpak, Podman   │
 │    Perfis declarativos: personal (padrão) | enterprise             │
 └────────────────────────────────────────────────────────────────────┘

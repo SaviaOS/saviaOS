@@ -128,6 +128,7 @@ for f in install-savia.sh savia-hud savia-topbar savia-dock savia-theme savia-la
   chmod 0755 "${WORK}/savia-payload/${f}"
 done
 printf '%s\n' "${SAVIAOS_VERSION}" > "${WORK}/savia-payload/VERSION"
+cp "${REPO_DIR}/os/keys/saviaos-release.pub" "${WORK}/savia-payload/saviaos-release.pub"
 cp "${REPO_DIR}/os/systemd/saviaos-updater.service" "${REPO_DIR}/os/systemd/saviaos-updater.timer" "${REPO_DIR}/os/systemd/savia-ui-server.service" "${WORK}/savia-payload/systemd/"
 for f in savia_orchestrator.py savia_mcp.py savia_i18n.py savia_inbox.py savia_apps.py savia_store.py savia-shell.html savia-settings.html savia-files.html savia-docs.html savia-tasks.html savia-inbox.html savia-store.html models-catalog.json waybar-topbar.jsonc waybar-topbar.css fuzzel.ini; do
   cp "${REPO_DIR}/os/installer/${f}" "${WORK}/savia-payload/${f}"

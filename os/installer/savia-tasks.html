@@ -290,6 +290,14 @@
       renderBody();
     }
 
+    function winActionByIdx(action, idx) {
+      const w = (window._renderedWins || [])[idx];
+      if (w) winAction(action, w.app_id, w.title);
+    }
+    function killProcByIdx(idx, force) {
+      const p = (window._renderedProcs || [])[idx];
+      if (p) killProc(p.pid, p.name, force);
+    }
     async function winAction(action, appId, title) {
       const r = await fetch('/api/tasks/window', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -432,6 +440,7 @@
 
       if (curTab === 'windows') {
         const wins = (snap.windows || []).filter(w => !q || (w.title + ' ' + w.app_id).toLowerCase().includes(q));
+        window._renderedWins = wins;
         if (!wins.length) {
           body.innerHTML = '<div class="empty">Nenhuma janela aberta correspondente.</div>';
           return;
@@ -442,7 +451,7 @@
             <button class="btn danger sm" onclick="closeAllWindows()">Fechar todos os aplicativos</button>
           </div>
           <div class="win-list">
-            ${wins.map(w => `
+            ${wins.map((w, idx) => `
               <div class="win-row" data-swipe="${w.is_self ? '0' : '1'}" data-appid="${esc(w.app_id)}" data-title="${esc(w.title)}">
                 <div class="win-left">
                   <img class="win-ic" src="${esc(w.icon_url || ('/icons/' + w.icon))}" alt="" />
@@ -452,9 +461,9 @@
                   </div>
                 </div>
                 <div class="win-actions">
-                  <button class="btn sm" onclick='winAction("focus", ${JSON.stringify(w.app_id)}, ${JSON.stringify(w.title)})'>Focar</button>
-                  <button class="btn sm" onclick='winAction("minimize", ${JSON.stringify(w.app_id)}, ${JSON.stringify(w.title)})'>Minimizar</button>
-                  ${w.is_self ? '' : `<button class="btn danger sm" onclick='winAction("close", ${JSON.stringify(w.app_id)}, ${JSON.stringify(w.title)})'>Fechar</button>`}
+                  <button class="btn sm" onclick="winActionByIdx('focus', ${idx})">Focar</button>
+                  <button class="btn sm" onclick="winActionByIdx('minimize', ${idx})">Minimizar</button>
+                  ${w.is_self ? '' : `<button class="btn danger sm" onclick="winActionByIdx('close', ${idx})">Fechar</button>`}
                 </div>
               </div>
             `).join('')}
@@ -472,6 +481,8 @@
           if (typeof av === 'string') return av.localeCompare(bv) * sortDir;
           return ((av || 0) - (bv || 0)) * sortDir;
         });
+        const shownProcs = procs.slice(0, 80);
+        window._renderedProcs = shownProcs;
         const arrow = k => sortKey === k ? (sortDir < 0 ? ' ↓' : ' ↑') : '';
         body.innerHTML = `
           <div class="table-wrap">
@@ -487,7 +498,7 @@
                 </tr>
               </thead>
               <tbody>
-                ${procs.slice(0, 80).map(p => `
+                ${shownProcs.map((p, idx) => `
                   <tr>
                     <td>
                       <div class="proc-name">
@@ -504,8 +515,8 @@
                     <td style="text-align:right; white-space:nowrap;">
                       ${p.protected
                         ? '<span class="pill sys">Protegido</span>'
-                        : `<button class="btn sm" onclick='killProc(${p.pid}, ${JSON.stringify(p.name)}, false)'>Encerrar</button>
-                           <button class="btn danger sm" onclick='killProc(${p.pid}, ${JSON.stringify(p.name)}, true)'>Forçar</button>`}
+                        : `<button class="btn sm" onclick="killProcByIdx(${idx}, false)">Encerrar</button>
+                           <button class="btn danger sm" onclick="killProcByIdx(${idx}, true)">Forçar</button>`}
                     </td>
                   </tr>
                 `).join('')}

@@ -604,6 +604,7 @@
     function renderItems() {
       const canvas = document.getElementById('canvas');
       const items = filteredItems();
+      window._renderedFileItems = items;
       if (!items.length) {
         const isTrash = !!data?.is_trash;
         canvas.innerHTML = `
@@ -624,11 +625,11 @@
           <table class="list-table">
             <thead><tr><th>Nome</th><th>Modificado</th><th>Tamanho</th><th>Tipo</th></tr></thead>
             <tbody>
-              ${items.map(it => `
+              ${items.map((it, idx) => `
                 <tr class="list-row ${selectedPath === it.path ? 'selected' : ''}"
-                    onclick="selectItem('${esc(it.path)}', event)"
-                    ondblclick="openItem('${esc(it.path)}')"
-                    oncontextmenu="onItemCtx('${esc(it.path)}', event)">
+                    onclick="selectItemByIdx(${idx}, event)"
+                    ondblclick="openItemByIdx(${idx})"
+                    oncontextmenu="onItemCtxByIdx(${idx}, event)">
                   <td><div class="list-name"><span class="list-ic">${fileSvg(it, 20)}</span><span>${esc(it.name)}</span></div></td>
                   <td class="muted">${esc(it.mtime_human)}</td>
                   <td class="muted">${it.is_dir ? '—' : esc(it.size_human)}</td>
@@ -639,11 +640,11 @@
           </table>
         `;
       } else {
-        canvas.innerHTML = `<div class="grid">` + items.map(it => `
+        canvas.innerHTML = `<div class="grid">` + items.map((it, idx) => `
           <div class="tile ${selectedPath === it.path ? 'selected' : ''}"
-               onclick="selectItem('${esc(it.path)}', event)"
-               ondblclick="openItem('${esc(it.path)}')"
-               oncontextmenu="onItemCtx('${esc(it.path)}', event)"
+               onclick="selectItemByIdx(${idx}, event)"
+               ondblclick="openItemByIdx(${idx})"
+               oncontextmenu="onItemCtxByIdx(${idx}, event)"
                title="${esc(it.name)}">
             <div class="tile-ic">${fileSvg(it, 50)}</div>
             <div class="tile-name">${esc(it.name)}</div>
@@ -651,6 +652,28 @@
         `).join('') + `</div>`;
       }
     }
+
+    function selectItemByIdx(idx, ev) {
+      const it = (window._renderedFileItems || [])[idx];
+      if (it) selectItem(it.path, ev);
+    }
+    function openItemByIdx(idx) {
+      const it = (window._renderedFileItems || [])[idx];
+      if (it) openItem(it.path);
+    }
+    function onItemCtxByIdx(idx, ev) {
+      const it = (window._renderedFileItems || [])[idx];
+      if (it) onItemCtx(it.path, ev);
+    }
+    function getSelectedItem() {
+      return (data?.items || []).find(i => i.path === selectedPath) || null;
+    }
+    function openSelectedItem() { const it = getSelectedItem(); if (it) openItem(it.path); }
+    function renameSelectedItem() { const it = getSelectedItem(); if (it) promptRename(it.path, it.name); }
+    function duplicateSelectedItem() { const it = getSelectedItem(); if (it) duplicateItem(it.path); }
+    function trashSelectedItem() { const it = getSelectedItem(); if (it) trashItem(it.path); }
+    function restoreSelectedItem() { const it = getSelectedItem(); if (it) restoreItem(it.name); }
+    function deleteSelectedPermanent() { const it = getSelectedItem(); if (it) deletePermanent(it.path); }
 
     async function selectItem(path, ev) {
       if (ev) ev.stopPropagation();
@@ -702,14 +725,14 @@
 
       const isTrash = !!data?.is_trash;
       const actions = isTrash
-        ? `<button class="btn primary" onclick="restoreItem('${esc(item.name)}')">Restaurar Arquivo</button>
-           <button class="btn danger" onclick="deletePermanent('${esc(item.path)}')">Excluir Permanentemente</button>`
-        : `<button class="btn primary" onclick="openItem('${esc(item.path)}')">${item.is_dir ? 'Abrir Pasta' : 'Abrir Arquivo'}</button>
+        ? `<button class="btn primary" onclick="restoreSelectedItem()">Restaurar Arquivo</button>
+           <button class="btn danger" onclick="deleteSelectedPermanent()">Excluir Permanentemente</button>`
+        : `<button class="btn primary" onclick="openSelectedItem()">${item.is_dir ? 'Abrir Pasta' : 'Abrir Arquivo'}</button>
            <div style="display:flex;gap:6px;">
-             <button class="btn" style="flex:1" onclick="promptRename('${esc(item.path)}','${esc(item.name)}')">Renomear</button>
-             <button class="btn" style="flex:1" onclick="duplicateItem('${esc(item.path)}')">Duplicar</button>
+             <button class="btn" style="flex:1" onclick="renameSelectedItem()">Renomear</button>
+             <button class="btn" style="flex:1" onclick="duplicateSelectedItem()">Duplicar</button>
            </div>
-           <button class="btn danger" onclick="trashItem('${esc(item.path)}')">Mover para Lixeira</button>`;
+           <button class="btn danger" onclick="trashSelectedItem()">Mover para Lixeira</button>`;
 
       el.innerHTML = `
         <div class="insp-hero">
@@ -824,26 +847,35 @@
       ev.preventDefault();
       ev.stopPropagation();
       const m = document.getElementById('ctx');
-      m.innerHTML = items.map(it => it === '-' ? '<div class="ctx-sep"></div>' :
-        `<button class="ctx-item ${it.danger ? 'danger' : ''}" onclick="${it.fn}">${esc(it.label)}</button>`
-      ).join('');
+      window._ctxCallbacks = [];
+      m.innerHTML = items.map(it => {
+        if (it === '-') return '<div class="ctx-sep"></div>';
+        const cidx = window._ctxCallbacks.push(it.action) - 1;
+        return `<button class="ctx-item ${it.danger ? 'danger' : ''}" onclick="runCtxAction(${cidx})">${esc(it.label)}</button>`;
+      }).join('');
       m.classList.add('show');
       const x = Math.min(ev.clientX, window.innerWidth - 200);
       const y = Math.min(ev.clientY, window.innerHeight - (items.length * 32 + 20));
       m.style.left = Math.max(8, x) + 'px';
       m.style.top = Math.max(8, y) + 'px';
     }
+    function runCtxAction(idx) {
+      const fn = (window._ctxCallbacks || [])[idx];
+      closeCtx();
+      if (typeof fn === 'function') fn();
+    }
     function closeCtx() { document.getElementById('ctx').classList.remove('show'); }
 
     function onCanvasClick() { closeCtx(); selectedPath = null; renderItems(); renderInspector(); }
     function onCanvasCtx(ev) {
       if (data?.is_trash) {
-        showCtx(ev, [{ label: 'Esvaziar Lixeira', danger: true, fn: 'emptyTrash()' }]);
+        showCtx(ev, [{ label: 'Esvaziar Lixeira', danger: true, action: () => emptyTrash() }]);
         return;
       }
-      const list = [{ label: 'Nova Pasta', fn: 'promptMkdir()' }, { label: 'Atualizar', fn: 'reload()' }];
+      const list = [{ label: 'Nova Pasta', action: () => promptMkdir() }, { label: 'Atualizar', action: () => reload() }];
       if (data?.appearance?.advanced_mode && data?.path) {
-        list.push('-', { label: 'Abrir no Terminal', fn: `fetch('/api/files/open_terminal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:'${esc(data.path)}'})});closeCtx();` });
+        const curPath = data.path;
+        list.push('-', { label: 'Abrir no Terminal', action: () => fetch('/api/files/open_terminal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: curPath }) }) });
       }
       showCtx(ev, list);
     }
@@ -854,17 +886,17 @@
       if (!item) return;
       if (data?.is_trash) {
         showCtx(ev, [
-          { label: 'Restaurar', fn: `restoreItem('${esc(item.name)}')` },
+          { label: 'Restaurar', action: () => restoreItem(item.name) },
           '-',
-          { label: 'Excluir Permanentemente', danger: true, fn: `deletePermanent('${esc(item.path)}')` },
+          { label: 'Excluir Permanentemente', danger: true, action: () => deletePermanent(item.path) },
         ]);
       } else {
         showCtx(ev, [
-          { label: item.is_dir ? 'Abrir Pasta' : 'Abrir', fn: `openItem('${esc(item.path)}')` },
-          { label: 'Renomear', fn: `promptRename('${esc(item.path)}','${esc(item.name)}')` },
-          { label: 'Duplicar', fn: `duplicateItem('${esc(item.path)}')` },
+          { label: item.is_dir ? 'Abrir Pasta' : 'Abrir', action: () => openItem(item.path) },
+          { label: 'Renomear', action: () => promptRename(item.path, item.name) },
+          { label: 'Duplicar', action: () => duplicateItem(item.path) },
           '-',
-          { label: 'Mover para Lixeira', danger: true, fn: `trashItem('${esc(item.path)}')` },
+          { label: 'Mover para Lixeira', danger: true, action: () => trashItem(item.path) },
         ]);
       }
     }

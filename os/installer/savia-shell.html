@@ -1471,19 +1471,45 @@
       if (planToggleBtn) planToggleBtn.classList.remove('on');
       await send();
     }
+    const strategyFileStore = [];
+    const strategyStepStore = [];
+    function openStrategyFileByIdx(idx) {
+      const p = strategyFileStore[idx];
+      if (p) openStrategyFile(p);
+    }
+    function runStrategyStepByIdx(idx) {
+      const st = strategyStepStore[idx];
+      if (st) runStrategyStep(st.filename, st.index, st.title);
+    }
+    function selectChatByIdx(idx) {
+      const c = chats[idx];
+      if (c) selectChat(c.id);
+    }
+    function cancelRunByIdx(idx, ev) {
+      const c = chats[idx];
+      if (c) cancelRun(c.id, ev);
+    }
     function renderStrategyCard(art, rawMd) {
       if (!art || !art.filename) return '';
       const steps = Array.isArray(art.steps) ? art.steps : [];
       const midx = msgCopyStore.push(String(rawMd || '')) - 1;
+      const fidx = strategyFileStore.push(String(art.path || art.filename)) - 1;
       const stepsHtml = steps.length
-        ? `<div class="plan-steps">${steps.map(s => `
+        ? `<div class="plan-steps">${steps.map(s => {
+            const sidx = strategyStepStore.push({
+              filename: String(art.filename),
+              index: Number(s.index) || 1,
+              title: String(s.title || ('Etapa ' + (Number(s.index) || 1))),
+            }) - 1;
+            return `
             <div class="plan-step">
               <span class="plan-step-l">
                 <span>${s.done ? '☑' : '☐'}</span>
                 <span class="plan-step-txt">${esc(s.title || ('Etapa ' + s.index))}</span>
               </span>
-              <button type="button" class="plan-run-step" onclick="runStrategyStep('${esc(art.filename)}', ${Number(s.index) || 1}, '${esc(String(s.title || '').replace(/['\\\n\r]/g, ' '))}')">Executar →</button>
-            </div>`).join('')}</div>`
+              <button type="button" class="plan-run-step" onclick="runStrategyStepByIdx(${sidx})">Executar →</button>
+            </div>`;
+          }).join('')}</div>`
         : '';
       return `<div class="plan-card">
         <div class="plan-head">
@@ -1492,7 +1518,7 @@
             ${steps.length ? `<span class="plan-pill">${steps.length} etapas</span>` : ''}
           </span>
           <span class="plan-acts">
-            <button type="button" class="plan-btn" onclick="openStrategyFile('${esc(art.path || art.filename)}')">Abrir .md</button>
+            <button type="button" class="plan-btn" onclick="openStrategyFileByIdx(${fidx})">Abrir .md</button>
             <button type="button" class="plan-btn" onclick="copyMessage(${midx}, this)">Copiar .md</button>
           </span>
         </div>
@@ -1504,14 +1530,14 @@
         runList.innerHTML = '';
         return;
       }
-      runList.innerHTML = chats.map(c => {
+      runList.innerHTML = chats.map((c, idx) => {
         const st = c.status || 'done';
         const dotCls = st === 'running' ? 'dot-run' : (st === 'done' ? 'dot-done' : (st === 'cancelled' ? 'dot-cancel' : 'dot-err'));
         const active = c.id === selectedChatId ? ' active' : '';
         const stopHtml = st === 'running'
-          ? `<span class="run-stop" role="button" title="Cancelar execução" onclick="cancelRun('${esc(c.id)}', event)">■</span>`
+          ? `<span class="run-stop" role="button" title="Cancelar execução" onclick="cancelRunByIdx(${idx}, event)">■</span>`
           : '';
-        return `<button class="run-item${active}" onclick="selectChat('${esc(c.id)}')"><span class="${dotCls}"></span><span class="run-txt">${esc(c.title || 'Conversa')}</span>${stopHtml}</button>`;
+        return `<button class="run-item${active}" onclick="selectChatByIdx(${idx})"><span class="${dotCls}"></span><span class="run-txt">${esc(c.title || 'Conversa')}</span>${stopHtml}</button>`;
       }).join('');
     }
     function selectChat(id) {
@@ -1551,7 +1577,7 @@
         ? `Orquestrador SaviaOS · executando (${steps.length} ${steps.length === 1 ? 'passo' : 'passos'})`
         : `Orquestrador SaviaOS · ${steps.length} ${steps.length === 1 ? 'passo' : 'passos'} concluídos`;
       const cancelInline = (isLive && selectedChatId)
-        ? `<button type="button" class="orch-cancel-btn" onclick="cancelRun('${esc(selectedChatId)}', event)">Cancelar</button>`
+        ? `<button type="button" class="orch-cancel-btn" onclick="cancelRun(selectedChatId, event)">Cancelar</button>`
         : '';
       return `<details class="orch-card"${running ? ' open' : ''}>
         <summary class="orch-sum">

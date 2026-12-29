@@ -51,11 +51,11 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
   ```
   GitHub Actions runs tests, builds lightweight **OTA packages (`~3 MB`, `amd64` and `arm64`)**, builds full **ISOs (`intel-x86_64` and `arm64`)**, generates `SHA256SUMS.txt`, and publishes the Release automatically with changelog.
 - **On an installed OS (OTA updates):**
-  - Background root auto-updates are **off by default (opt-in)** (`auto_update: false`); apply on demand via **Settings → System** or terminal — with mandatory **SHA-256** verification, offline **Ed25519** signature verification support (`SHA256SUMS.txt.sig` + `/etc/saviaos-release.pub`), backups in `/var/lib/saviaos/backups/`, and instant rollback:
+  - Background root auto-updates are **off by default (opt-in)** (`auto_update: false`); apply on demand via **Settings → System** or terminal — with mandatory **Ed25519** (`SHA256SUMS.txt.sig` verified offline against `/etc/saviaos-release.pub`, fail-closed) and **SHA-256** verification, backups in `/var/lib/saviaos/backups/`, and instant rollback:
     ```bash
     savia-update status        # show current version and last check
     savia-update check         # check latest Release on GitHub
-    sudo savia-update apply    # download, verify SHA-256 (+ Ed25519 if configured), and update
+    sudo savia-update apply    # download, verify Ed25519 + SHA-256, and update
     sudo savia-update rollback # instantly revert to the previous version
     ```
 
@@ -68,7 +68,12 @@ Technical transparency for early adopters and auditors:
 - **Strict Desktop vs P2P Mesh Isolation:** the desktop UI and local APIs bind strictly to **`127.0.0.1:7777`** (`systemd --user`, `UMask=0077`). The P2P Mesh plane (`savia-mesh-v2`) is **off by default (opt-in)** and listens on a dedicated **TLS 1.3 port (`:7778` dual-stack IPv6/IPv4)** with mandatory `cluster_token` (fail-closed), `node_id`-based SHA-256 pinning (DHCP-safe), zero unauthenticated inventory leaks on `/mesh/ping`, battery-aware pause, and a desktop concurrency semaphore to prevent OOM.
 - **Default Host Hardening:** the ISO installs and enables **UFW (`deny incoming`)**, keeps `ssh` disabled at boot, and only allows `:7778` / `:50052` on VPN overlay interfaces (`tailscale0` / `wg0`). LAN UDP discovery is `OFF` by default and requires **HMAC-SHA256** signed beacons.
 - **P2P Across NAT / CGNAT (No VPS Required):** connect your machines with **Tailscale** or **WireGuard** and pair in 1 click using `savia-peer://...` (via **Settings → AI Engines** or `bash scripts/start-gpu-mesh-worker.sh` on a GPU Mac/PC).
-- **Current Stack vs Roadmap:** the Rust binary ([`src/`](src/)) currently powers the `saviaos` CLI, router, `bwrap` sandbox wrapper, and cryptographic **Ed25519** skill verification; the desktop bridge/multi-agent orchestrator runs in Python (`savia-ui-server.py` under `systemd --user`) ahead of the planned Rust daemon + `iroh` QUIC P2P migration. CPU-only `14B` models take tens of seconds — connect a GPU worker or local GPU for interactive latency (`3–15s`).
+- **Current Stack & Honest Security Scope:**
+  - Official `x86_64` and `ARM64` release ISOs are built via [`os/installer/build-iso.sh`](os/installer/build-iso.sh) (`xorriso` + `cpio` remastering Debian 13 netinst); `os/mkosi.conf` is kept only as an experimental optional profile.
+  - The local desktop bridge (`127.0.0.1:7777`) enforces a per-session `X-Savia-Local` token (`~/.config/saviaos/local_token`, `0600`), strict `Host` validation, `Content-Type: application/json`, and blocks `Origin: null` and cross-site requests.
+  - Approved `shell_exec`, Python, and `solc` commands run inside Bubblewrap (`bwrap --unshare-all`, no network, no access to `~/.config/saviaos`, writable scope restricted to `/tmp` and `~/Documentos`), plus the Rust destructive-command blocklist (`src/sandbox.rs`).
+  - Model downloads use the **Ollama OCI registry (SHA-256 verified)** and optional HTTP webseed (`aria2c`); BitTorrent/magnet P2P distribution only activates when verified magnet links and SHA-256 hashes are published in `catalog/models.json`.
+  - The automated VM preseed (`preseed-auto.cfg`) omits `ssh-server` and expires the initial VM password at first login (`chage -d 0`); use the default interactive PC preseed (`preseed-pc.cfg`) on physical hardware.
 
 ---
 

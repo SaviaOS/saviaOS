@@ -22,6 +22,7 @@ FALLBACK_VERSION_FILE = Path("/usr/local/share/saviaos/VERSION")
 BACKUP_ROOT = Path("/var/lib/saviaos/backups")
 STATE_FILE = Path("/var/lib/saviaos/updater-state.json")
 RELEASE_PUBKEY_PATH = Path(os.environ.get("SAVIAOS_RELEASE_PUBKEY", "/etc/saviaos-release.pub"))
+FALLBACK_PUBKEY_PATH = Path("/usr/local/share/saviaos/saviaos-release.pub")
 USER_CFG_CANDIDATES = [
     Path("/etc/saviaos-updater.json"),
     Path.home() / ".config/saviaos/updater.json",
@@ -238,12 +239,15 @@ def apply_update(force: bool = False, reload_ui_server: bool = False) -> dict:
         sums_path = tmp / "SHA256SUMS.txt"
 
         download_file(info["sha256sums_url"], sums_path, timeout=30)
-        # Verificação criptográfica offline Ed25519 (obrigatória quando /etc/saviaos-release.pub existir)
-        require_sig = RELEASE_PUBKEY_PATH.is_file() or os.environ.get("SAVIAOS_REQUIRE_ED25519") == "1"
+        # Verificação criptográfica offline Ed25519 obrigatória por padrão (fail-closed)
+        require_sig = os.environ.get("SAVIAOS_ALLOW_UNSIGNED_OTA") != "1"
         ed25519_verified = False
+        pubkey_file = RELEASE_PUBKEY_PATH if RELEASE_PUBKEY_PATH.is_file() else (
+            FALLBACK_PUBKEY_PATH if FALLBACK_PUBKEY_PATH.is_file() else None
+        )
         if require_sig:
-            if not RELEASE_PUBKEY_PATH.is_file():
-                return {"ok": False, "error": f"Chave pública Ed25519 ausente em {RELEASE_PUBKEY_PATH}."}
+            if pubkey_file is None:
+                return {"ok": False, "error": f"Chave pública Ed25519 ausente em {RELEASE_PUBKEY_PATH} (fail-closed)."}
             if not info.get("sha256sums_sig_url"):
                 return {"ok": False, "error": "Assinatura Ed25519 (SHA256SUMS.txt.sig) ausente na Release (fail-closed)."}
             sig_path = tmp / "SHA256SUMS.txt.sig"
@@ -251,7 +255,7 @@ def apply_update(force: bool = False, reload_ui_server: bool = False) -> dict:
             ver_p = subprocess.run(
                 [
                     "openssl", "pkeyutl", "-verify", "-pubin",
-                    "-inkey", str(RELEASE_PUBKEY_PATH),
+                    "-inkey", str(pubkey_file),
                     "-rawin", "-in", str(sums_path), "-sigfile", str(sig_path),
                 ],
                 capture_output=True, text=True, timeout=15,
@@ -339,6 +343,9 @@ def apply_update(force: bool = False, reload_ui_server: bool = False) -> dict:
         VERSION_FILE.write_text(new_ver + "\n", encoding="utf-8")
         FALLBACK_VERSION_FILE.parent.mkdir(parents=True, exist_ok=True)
         FALLBACK_VERSION_FILE.write_text(new_ver + "\n", encoding="utf-8")
+        bundled_pub = extract_dir / "share" / "saviaos" / "saviaos-release.pub"
+        if bundled_pub.is_file() and not RELEASE_PUBKEY_PATH.is_file():
+            run_install(bundled_pub, RELEASE_PUBKEY_PATH, "0644")
 
         reload_live_components(reload_ui_server=reload_ui_server)
         return {
@@ -347,6 +354,7 @@ def apply_update(force: bool = False, reload_ui_server: bool = False) -> dict:
             "previous_version": info["current_version"],
             "current_version": new_ver,
             "sha256": actual_hash,
+            "ed25519_verified": ed25519_verified,
             "message": f"SaviaOS atualizado de v{info['current_version']} para v{new_ver}.",
         }
 

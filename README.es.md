@@ -51,12 +51,11 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
   ```
   GitHub Actions ejecuta las pruebas, genera los paquetes ligeros **OTA (`~3 MB`, `amd64` y `arm64`)**, construye las **ISOs completas (`intel-x86_64` y `arm64`)**, calcula `SHA256SUMS.txt` y publica la Release automáticamente con changelog.
 - **En el sistema operativo instalado (actualización automática):**
-  - El temporizador `saviaos-updater.timer` (`systemd`) comprueba nuevas releases cada 6 horas, exige validación **SHA-256**, crea un respaldo en `/var/lib/saviaos/backups/` y aplica la actualización en segundo plano (con recarga suave sin cerrar tu sesión).
-  - Se controla desde **Ajustes → Sistema** o por terminal:
+  - Las actualizaciones automáticas en segundo plano están **desactivadas por defecto (opt-in)** (`auto_update: false`); se aplican bajo demanda desde **Ajustes → Sistema** o terminal, con verificación obligatoria **Ed25519** (`SHA256SUMS.txt.sig` contra `/etc/saviaos-release.pub`, fail-closed) + **SHA-256**, respaldo en `/var/lib/saviaos/backups/` y rollback instantáneo:
     ```bash
     savia-update status        # muestra la versión actual y el último check
     savia-update check         # consulta la última Release en GitHub
-    sudo savia-update apply    # descarga, valida SHA-256 y actualiza ahora
+    sudo savia-update apply    # descarga, valida Ed25519 + SHA-256 y actualiza ahora
     sudo savia-update rollback # vuelve al instante a la versión anterior
     ```
 
@@ -79,7 +78,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ### En VM (UTM en Mac Apple Silicon, VirtualBox, QEMU)
 - Selecciona `saviaos-vX.Y.Z-arm64.iso` (Mac Apple Silicon) o `saviaos-vX.Y.Z-intel-x86_64.iso` (x86_64).
-- En GRUB puedes usar **`Instalar SaviaOS X.Y.Z (Automatico - VM / Disco Dedicado)`** para una instalación 100% desatendida (cuenta por defecto: `savia` / contraseña `savia`, modificable libremente tras el arranque).
+- En GRUB puedes usar **`Instalar SaviaOS X.Y.Z (Automatico - VM / Disco Dedicado)`** para pruebas en VM local (`ssh-server` desactivado y contraseña inicial expirada en el primer acceso mediante `chage -d 0`). Para PCs reales, usa siempre el modo interactivo predeterminado (`preseed-pc.cfg`).
 
 ---
 

@@ -729,18 +729,23 @@
       if (e === 'docx' || e === 'odt') return 'docx';
       return '';
     }
+    function openDocByIdx(idx) {
+      const it = (window._renderedDocs || [])[idx];
+      if (it) openDoc(it.path);
+    }
     function renderDocList() {
       const q = (document.getElementById('filter-q').value || '').trim().toLowerCase();
       const filtered = docsList.filter(it => !q || it.name.toLowerCase().includes(q));
+      window._renderedDocs = filtered;
       const el = document.getElementById('doc-list');
       if (!filtered.length) {
         el.innerHTML = `<div style="padding:18px 10px;color:var(--muted);font-size:12px;text-align:center;">Nenhum documento encontrado</div>`;
         return;
       }
-      el.innerHTML = filtered.map(it => {
+      el.innerHTML = filtered.map((it, idx) => {
         const active = curDoc && curDoc.path === it.path ? ' active' : '';
         const e = (it.ext || '').replace(/^\./, '') || 'txt';
-        return `<button type="button" class="doc-item${active}" onclick="openDoc('${esc(it.path)}')">
+        return `<button type="button" class="doc-item${active}" onclick="openDocByIdx(${idx})">
           <span class="doc-name" title="${esc(it.name)}">${esc(it.name)}</span>
           <span class="ext-pill ${extClass(e)}">${esc(e)}</span>
         </button>`;

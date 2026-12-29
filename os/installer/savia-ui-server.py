@@ -93,6 +93,31 @@ APPROVALS_PATH = CFG_DIR / "approvals.json"
 DOCK_PATH = CFG_DIR / "dock.json"
 MESH_CFG_PATH = CFG_DIR / "mesh.json"
 NODE_ID_PATH = CFG_DIR / "node-id"
+LOCAL_TOKEN_PATH = CFG_DIR / "local_token"
+
+
+def ensure_local_api_token() -> str:
+    """Gera/persiste token local 256-bit (chmod 0600) exigido em POST /api/* contra CSRF e Origin: null."""
+    env_tok = (os.environ.get("SAVIAOS_LOCAL_API_TOKEN") or "").strip()
+    if env_tok and len(env_tok) >= 16:
+        tok = env_tok
+    else:
+        tok = pysecrets.token_hex(32)
+    try:
+        CFG_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(CFG_DIR, 0o700)
+        tmp = LOCAL_TOKEN_PATH.with_suffix(".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(tok + "\n")
+        os.replace(tmp, LOCAL_TOKEN_PATH)
+        os.chmod(LOCAL_TOKEN_PATH, 0o600)
+    except Exception:
+        pass
+    return tok
+
+
+LOCAL_API_TOKEN = ensure_local_api_token()
 RUNS_PATH = STATE_DIR / "runs.json"
 VOICE_WAV = Path("/tmp/aios-voice.wav")
 
@@ -1921,7 +1946,13 @@ def _is_sensitive_path(p: Path) -> bool:
     )
     if any(rp == bp or rp.startswith(bp + "/") for bp in blocked_prefixes):
         return True
-    if rp == str(SECRETS_PATH.resolve()) or rp == str(MESH_CFG_PATH.resolve()) or rp == str(NODE_ID_PATH.resolve()) or low.endswith(("/secrets.json", "/mesh.json", "/mesh-tls.key", "/node-id")):
+    if (
+        rp == str(SECRETS_PATH.resolve())
+        or rp == str(MESH_CFG_PATH.resolve())
+        or rp == str(NODE_ID_PATH.resolve())
+        or rp == str(LOCAL_TOKEN_PATH.resolve())
+        or low.endswith(("/secrets.json", "/mesh.json", "/mesh-tls.key", "/node-id", "/local_token"))
+    ):
         return True
     return False
 
@@ -2352,6 +2383,56 @@ def ollama_structured_json(prompt: str, schema: dict, system: str, cfg: dict, pr
         return json.loads(raw)
     except Exception:
         return None
+
+
+def _run_shell_in_bwrap(cmd: str, perms: dict | None = None, timeout: int = 20) -> tuple[bool, str]:
+    """Executa comandos de shell isolados em Bubblewrap (sem rede, sem cofre ~/.config/saviaos, sem capabilities).
+    Respeita trava destrutiva em Rust (saviaos ask --dry-run) e falha fechado se sandbox_bwrap=True sem bwrap."""
+    p = perms if perms is not None else load_permissions()
+    if p.get("block_destructive", True) and os.path.exists(SAVIAOS_BIN):
+        try:
+            chk = subprocess.run([SAVIAOS_BIN, "ask", "--dry-run", cmd], capture_output=True, timeout=10)
+            if chk.returncode == 3:
+                return False, "Bloqueado pela sandbox de segurança Linux (padrão destrutivo)."
+        except Exception:
+            pass
+    use_bwrap = bool(p.get("sandbox_bwrap", True))
+    if use_bwrap:
+        bwrap = find_bin("bwrap")
+        if not bwrap:
+            return False, "Sandbox Bubblewrap (bwrap) indisponível; execução de shell bloqueada por segurança (fail-closed)."
+        DOCS_DIR.mkdir(parents=True, exist_ok=True)
+        run_cmd = [
+            bwrap,
+            "--unshare-all", "--die-with-parent", "--new-session",
+            "--clearenv",
+            "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+            "--setenv", "HOME", str(DOCS_DIR),
+            "--setenv", "LANG", "C.UTF-8",
+            "--cap-drop", "ALL",
+            "--ro-bind", "/usr", "/usr",
+            "--ro-bind", "/lib", "/lib",
+            "--ro-bind", "/bin", "/bin",
+        ]
+        for extra_ro in ("/lib64", "/etc/alternatives"):
+            if os.path.exists(extra_ro):
+                run_cmd += ["--ro-bind", extra_ro, extra_ro]
+        run_cmd += [
+            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--bind", str(DOCS_DIR), str(DOCS_DIR),
+            "--chdir", str(DOCS_DIR),
+            "bash", "-lc", cmd,
+        ]
+    else:
+        run_cmd = ["bash", "-lc", cmd]
+    try:
+        res = subprocess.run(run_cmd, capture_output=True, text=True, timeout=timeout)
+        out = (res.stdout + res.stderr).strip() or "(sem saída)"
+        return True, out
+    except subprocess.TimeoutExpired:
+        return False, f"Comando excedeu o tempo limite ({timeout}s) dentro da sandbox."
+    except Exception as exc:
+        return False, f"Erro ao executar comando na sandbox: {exc}"
 
 
 def _run_python_in_bwrap(code: str) -> tuple[bool, str]:
@@ -4340,14 +4421,15 @@ def decide_approval(approval_id: str, decision: str, edited_body: str = None) ->
 
     if kind == "shell_cmd":
         cmd = item.get("meta", {}).get("cmd", "")
-        if load_permissions().get("block_destructive", True) and os.path.exists(SAVIAOS_BIN):
-            if subprocess.run([SAVIAOS_BIN, "ask", "--dry-run", cmd], capture_output=True, timeout=10).returncode == 3:
-                return {"ok": False, "error": "Bloqueado pela sandbox de segurança Linux."}
-        res = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=20)
-        out = (res.stdout + res.stderr).strip() or "(sem saída)"
+        ok_sh, out = _run_shell_in_bwrap(cmd, perms=load_permissions(), timeout=20)
+        if not ok_sh:
+            item["status"], item["decided_at"], item["result"] = "rejected", now_iso(), out[:2000]
+            save_approvals(items)
+            log_audit("Usuário", "shell_exec", f"Bloqueado na sandbox: {cmd}", "BLOQUEADO")
+            return {"ok": False, "error": out}
         item["status"], item["decided_at"], item["result"] = "approved", now_iso(), out[:2000]
         save_approvals(items)
-        log_audit("Usuário", "shell_exec", f"Aprovou comando: {cmd}", "APROVADO")
+        log_audit("Usuário", "shell_exec", f"Aprovou comando (bwrap): {cmd}", "APROVADO")
         return {"ok": True, "item": item, "message": out[:2000]}
 
     item["status"], item["decided_at"] = "approved", now_iso()
@@ -4697,9 +4779,12 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             ap = add_approval({"kind": "shell_cmd", "title": "Executar comando no Terminal", "subtitle": cmd, "body": cmd, "meta": {"cmd": cmd}})
             log_audit("Chat", "shell_exec", cmd, "PENDENTE")
             return finish({"kind": "approval_needed", "title": "Aprovação necessária", "text": f"A ferramenta **Terminal** exige sua confirmação antes de rodar:\n`{cmd}`", "approval": ap})
-        res = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=20)
-        log_audit("Chat", "shell_exec", cmd, "PERMITIDO")
-        return finish({"kind": "code", "title": "Saída do Terminal", "text": (res.stdout + res.stderr).strip() or "(concluído)"})
+        ok_sh, out_sh = _run_shell_in_bwrap(cmd, perms=perms, timeout=20)
+        if not ok_sh:
+            log_audit("Chat", "shell_exec", cmd, "BLOQUEADO")
+            return finish({"kind": "blocked", "title": "Bloqueado pela Sandbox Linux", "text": out_sh})
+        log_audit("Chat", "shell_exec", f"{cmd} (bwrap)", "PERMITIDO")
+        return finish({"kind": "code", "title": "Saída do Terminal (bwrap)", "text": out_sh or "(concluído)"})
 
     # 8. Simulação financeira
     if len(msg) <= 160 and any(w in low for w in ("cenario", "cenário", "simula", "lucro", "margem", "fluxo de caixa")):
@@ -5638,12 +5723,29 @@ class Handler(BaseHTTPRequestHandler):
             and bool(re.match(r"^chrome-extension://[a-z0-9_-]{16,64}$", origin, re.I))
         )
 
+    def _is_allowed_local_host(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return True
+        return bool(re.match(r"^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", host))
+
+    def _is_allowed_local_origin(self, origin: str) -> bool:
+        # Bloqueia explicitamente Origin: null (<iframe sandbox>, data:, file:) e domínios externos
+        return bool(re.match(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", origin, re.I))
+
+    def _has_valid_local_token(self) -> bool:
+        provided = (self.headers.get("X-Savia-Local") or "").strip()
+        return bool(provided and LOCAL_API_TOKEN and hmac.compare_digest(provided, LOCAL_API_TOKEN))
+
     def _send(self, code: int, body: bytes, content_type: str) -> None:
         try:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             cors_origin = getattr(self, "_cors_origin", "")
             if cors_origin:
                 self.send_header("Access-Control-Allow-Origin", cors_origin)
@@ -5729,7 +5831,30 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def _send_html_file(self, filename: str) -> None:
-        raw = Path(os.path.join(WEB_ROOT, filename)).read_text(encoding="utf-8")
+        fpath = Path(os.path.join(WEB_ROOT, filename))
+        if not fpath.is_file():
+            alt = "savia-shell.html" if filename == "index.html" else f"savia-{filename}"
+            alt_p = Path(os.path.join(WEB_ROOT, alt))
+            if alt_p.is_file():
+                fpath = alt_p
+        raw = fpath.read_text(encoding="utf-8")
+        tok_js = (
+            "<script>(function(){"
+            f"const T={json.dumps(LOCAL_API_TOKEN)};"
+            "window.__SAVIA_LOCAL_TOKEN__=T;"
+            "const F=window.fetch.bind(window);"
+            "window.fetch=function(u,o){"
+            "const url=typeof u==='string'?u:(u&&u.url||'');"
+            "if(url.startsWith('/api/')||url.startsWith(location.origin+'/api/')){"
+            "o=Object.assign({},o);const h=new Headers(o.headers||{});"
+            "if(!h.has('X-Savia-Local'))h.set('X-Savia-Local',T);"
+            "o.headers=h;}"
+            "return F(u,o);};})();</script>"
+        )
+        if "<head>" in raw:
+            raw = raw.replace("<head>", f"<head>\n  {tok_js}", 1)
+        else:
+            raw = tok_js + "\n" + raw
         tag = '<script src="/i18n.js"></script>'
         if tag not in raw:
             if "</body>" in raw:
@@ -5747,9 +5872,21 @@ class Handler(BaseHTTPRequestHandler):
         if is_mesh_only and path != "/mesh/ping":
             self._json(403, {"error": "mesh node only"})
             return
-        if not path.startswith("/mesh/") and not _is_loopback_ip(cip):
-            self._json(403, {"error": "loopback only"})
-            return
+        if not path.startswith("/mesh/"):
+            if not _is_loopback_ip(cip):
+                self._json(403, {"error": "loopback only"})
+                return
+            if not self._is_allowed_local_host():
+                self._json(403, {"error": "invalid host"})
+                return
+            origin = (self.headers.get("Origin") or "").strip()
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if origin and not self._is_allowed_local_origin(origin):
+                self._json(403, {"error": "cross-origin blocked"})
+                return
+            if path.startswith("/api/") and sfs == "cross-site":
+                self._json(403, {"error": "cross-site blocked"})
+                return
         if path == "/i18n.js":
             js = savia_i18n.render_i18n_js().encode("utf-8")
             self.send_response(200)
@@ -6144,12 +6281,28 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {"error": "loopback only"})
             return
         if path.startswith("/api/"):
-            origin = (self.headers.get("Origin") or "").strip()
-            if self._is_allowed_ext_origin(origin, path):
-                self._cors_origin = origin
-            elif origin and not re.match(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$|^null$", origin, re.I):
-                self._json(403, {"error": "cross-origin blocked"})
+            if not self._is_allowed_local_host():
+                self._json(403, {"error": "invalid host"})
                 return
+            origin = (self.headers.get("Origin") or "").strip()
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            is_ext = self._is_allowed_ext_origin(origin, path)
+            if is_ext:
+                self._cors_origin = origin
+            else:
+                if origin and not self._is_allowed_local_origin(origin):
+                    self._json(403, {"error": "cross-origin blocked"})
+                    return
+                if sfs == "cross-site":
+                    self._json(403, {"error": "cross-site blocked"})
+                    return
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype != "application/json":
+                    self._json(415, {"error": "json content-type required"})
+                    return
+                if not self._has_valid_local_token():
+                    self._json(403, {"error": "local api token required"})
+                    return
         try:
             data = self._read_json()
         except Exception:

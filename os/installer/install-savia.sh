@@ -102,6 +102,10 @@ if [[ -f "${PAYLOAD}/VERSION" ]]; then
   install -m 0644 "${PAYLOAD}/VERSION" /etc/saviaos-version
   install -m 0644 "${PAYLOAD}/VERSION" /usr/local/share/saviaos/VERSION
 fi
+if [[ -f "${PAYLOAD}/saviaos-release.pub" ]]; then
+  install -m 0644 "${PAYLOAD}/saviaos-release.pub" /etc/saviaos-release.pub
+  install -m 0644 "${PAYLOAD}/saviaos-release.pub" /usr/local/share/saviaos/saviaos-release.pub
+fi
 if [[ -d "${PAYLOAD}/systemd" ]]; then
   install -m 0644 "${PAYLOAD}/systemd/saviaos-updater.service" /etc/systemd/system/saviaos-updater.service
   install -m 0644 "${PAYLOAD}/systemd/saviaos-updater.timer" /etc/systemd/system/saviaos-updater.timer

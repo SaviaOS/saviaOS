@@ -77,7 +77,7 @@ flowchart TD
 | **Interfaces** | `os/installer/savia-shell.html`, `savia-files.html`, `savia-settings.html` | Chat + Ejecuciones, SaviaOS Archivos estilo macOS Finder (barra de directorios oculta por defecto + Quick Look + Papelera XDG) y Ajustes del Sistema con Privilegios, Catálogo de Modelos, Conocimiento P2P y Sonido por programa. |
 | **Escritorio Wayland** | `os/installer/savia-topbar`, `savia-dock`, `savia-launchpad`, `savia-theme` | Barra superior con tray SNI + mezclador rápido de audio, Dock glass con Stack y Papelera, Launchpad en cuadrícula y selector global de tema Oscuro/Claro. |
 | **Catálogos** | `os/installer/models-catalog.json`, `catalog/models.json` | Manifiestos ligeros de la distro para selección y descarga en 1 clic de modelos open-source (`qwen3:8b`, `gemma3:4b`, `qwen3:4b`, `llama3.2:3b`, `qwen3:1.7b`, `qwen2.5:1.5b`, `gemma3:12b`, `deepseek-r1:8b`). |
-| **Build e Imágenes** | `os/utm/build-utm.sh`, `os/installer/build-iso.sh`, `os/mkosi.conf`, `os/systemd/saviaosd.service` | Build de la VM UTM (`SaviaOS.utm` Debian 13 ARM64), ISOs arrancables automatizadas y perfiles `mkosi` (`personal` y `enterprise`). |
+| **Build e Imágenes** | `os/installer/build-iso.sh`, `os/utm/build-utm.sh`, `os/systemd/` | Generador oficial de ISOs arrancables `x86_64` y `ARM64` (`xorriso` + `cpio` sobre Debian 13 netinst) y VM UTM (`os/mkosi.conf` es solo perfil experimental opcional). |
 
 ---
 
@@ -101,8 +101,9 @@ cargo run -- doctor
 # 2. Build de la VM preinstalada para UTM (ARM64)
 bash os/utm/build-utm.sh
 
-# 3. Build Debian Minimal vía mkosi (host Linux)
-mkosi -C os --profile=personal build
+# 3. Generar ISO oficial Debian 13 (amd64 o arm64 vía xorriso + cpio)
+bash os/installer/build-iso.sh amd64
+# Perfil experimental opcional: os/mkosi.conf (no se usa en las ISOs oficiales)
 ```
 
 ### Próximos Hitos

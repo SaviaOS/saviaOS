@@ -33,6 +33,8 @@ jobs:
             os/installer/savia_mcp.py \
             os/installer/savia_i18n.py \
             os/installer/savia_inbox.py \
+            os/installer/savia_apps.py \
+            os/installer/savia_store.py \
             os/installer/savia-notifyd \
             os/installer/savia-hud \
             os/installer/savia-topbar \
@@ -40,7 +42,7 @@ jobs:
             os/installer/savia-launchpad \
             os/installer/savia-theme \
             os/installer/savia-update
-          bash -n os/bootstrap.sh os/installer/build-iso.sh os/installer/install-savia.sh os/docker/entrypoint-node.sh os/utm/build-utm.sh scripts/release.sh scripts/start-gpu-mesh-worker.sh
+          bash -n os/bootstrap.sh os/installer/build-iso.sh os/installer/install-savia.sh os/installer/savia-app-install os/docker/entrypoint-node.sh os/utm/build-utm.sh scripts/release.sh scripts/start-gpu-mesh-worker.sh
           sh -n os/installer/labwc/autostart
       - name: Suíte de segurança P2P / Desktop fora de VPS
         run: python3 scripts/test-p2p-desktop-security.py
@@ -106,6 +108,7 @@ jobs:
           cp os/installer/wallpapers/wallpaper-dark.png "$STAGE/share/saviaos/wallpaper.png"
           cp os/installer/desktop/*.desktop "$STAGE/applications/"
           cp os/systemd/saviaos-updater.service os/systemd/saviaos-updater.timer os/systemd/savia-ui-server.service "$STAGE/systemd/"
+          cp os/keys/saviaos-release.pub "$STAGE/share/saviaos/saviaos-release.pub"
           printf '%s\n' "${{ steps.ver.outputs.ver }}" > "$STAGE/share/saviaos/VERSION"
           tar -czf "$PKG" -C "$STAGE" .
           ls -lh "$PKG"
