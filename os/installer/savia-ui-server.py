@@ -1101,7 +1101,7 @@ def _auto_save_generated_doc(user_msg: str, text: str) -> str:
         return ""
 
 
-def _compile_solidity_sandbox(code: str) -> tuple[bool, str]:
+def _compile_solidity_sandbox(code: str) -> tuple[bool | None, str]:
     """Compila Solidity com solc 0.8.24 real dentro de sandbox bwrap (sem rede, sem disco, OZ v5 incluso)."""
     solc_bin = find_bin("solc")
     if not solc_bin:
@@ -1111,7 +1111,11 @@ def _compile_solidity_sandbox(code: str) -> tuple[bool, str]:
     if os.path.isdir(oz_path):
         solc_cmd += ["--base-path", oz_path]
     solc_cmd.append("-")
-    bwrap = find_bin("bwrap") if not os.path.exists("/.dockerenv") else None
+    # Inside the node's Docker image bwrap cannot create namespaces: the container is the sandbox.
+    in_docker = os.path.exists("/.dockerenv")
+    bwrap = find_bin("bwrap") if not in_docker else None
+    if not bwrap and not in_docker:
+        return None, "sandbox_unavailable"
     if bwrap:
         cmd = [
             bwrap, "--unshare-all", "--die-with-parent", "--new-session",
@@ -1493,6 +1497,17 @@ def add_approval(item: dict) -> dict:
     items.insert(0, item)
     save_approvals(items)
     return item
+
+
+def add_mcp_approval(res: dict) -> dict:
+    """Enfileira para revisão a chamada que savia_mcp.call_tool devolveu com needs_approval."""
+    return add_approval({
+        "kind": "mcp_call",
+        "title": f"MCP {res['serverName']} · {res['toolName']}",
+        "subtitle": "Ferramenta de escrita MCP aguardando revisão",
+        "body": json.dumps(res["arguments"], ensure_ascii=False, indent=2),
+        "meta": {"serverId": res["serverId"], "toolName": res["toolName"], "arguments": res["arguments"]},
+    })
 
 
 def load_chats() -> list:
@@ -1940,6 +1955,7 @@ def _is_sensitive_path(p: Path) -> bool:
         f"{home_s}/.ssh",
         f"{home_s}/.gnupg",
         f"{home_s}/.aws",
+        str(CFG_DIR.resolve()),
         "/etc/shadow",
         "/etc/gshadow",
         "/etc/sudoers",
@@ -1951,10 +1967,28 @@ def _is_sensitive_path(p: Path) -> bool:
         or rp == str(MESH_CFG_PATH.resolve())
         or rp == str(NODE_ID_PATH.resolve())
         or rp == str(LOCAL_TOKEN_PATH.resolve())
-        or low.endswith(("/secrets.json", "/mesh.json", "/mesh-tls.key", "/node-id", "/local_token"))
+        or low.endswith(("/secrets.json", "/mesh.json", "/mesh-tls.key", "/node-id", "/local_token", "/mcp-servers.json"))
     ):
         return True
     return False
+
+
+USER_AREA_ERROR = "Alteração permitida apenas em pastas visíveis da sua pasta pessoal."
+
+
+def _is_user_area(p: Path) -> bool:
+    """True se p pode ser alterado: dentro da HOME, sem componente oculto (.bashrc, .config, .ssh) e fora de ~/bin (entra no PATH)."""
+    try:
+        home = HOME.resolve()
+        p = p.expanduser()
+        # Checks the entry itself and what it points to, so a symlink cannot hide either one.
+        for cand in (p.parent.resolve() / p.name, p.resolve()):
+            parts = cand.relative_to(home).parts
+            if not parts or parts[0] == "bin" or any(x.startswith(".") for x in parts):
+                return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
 
 
 def _check_auth_ratelimit(ip: str, limit: int = 15, window_s: float = 60.0) -> bool:
@@ -2072,6 +2106,11 @@ def _verify_udp_beacon(raw: bytes, token: str, max_skew_s: int = 30) -> dict | N
         return obj
     except Exception:
         return None
+
+
+def _mesh_ping_proof(token: str, nonce: str, cert_sha256: str) -> str:
+    """Prova que o nó conhece o cluster_token, amarrada ao certificado dele: um MITM não consegue repassá-la."""
+    return hmac.new(token.encode("utf-8"), f"savia-ping-v1|{nonce}|{cert_sha256}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
@@ -2444,27 +2483,26 @@ def _run_python_in_bwrap(code: str) -> tuple[bool, str]:
     )
     full_code = prelude + "\n" + code
     bwrap = find_bin("bwrap")
-    if bwrap:
-        cmd = [
-            bwrap,
-            "--unshare-all", "--die-with-parent", "--new-session",
-            "--clearenv",
-            "--setenv", "PATH", "/usr/bin:/bin",
-            "--setenv", "PYTHONIOENCODING", "utf-8",
-            "--setenv", "LANG", "C.UTF-8",
-            "--cap-drop", "ALL",
-            "--ro-bind", "/usr", "/usr",
-            "--ro-bind", "/lib", "/lib",
-            "--ro-bind", "/bin", "/bin",
-            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-            "--chdir", "/tmp",
-            "python3", "-I", "-c", full_code,
-        ]
-        if os.path.exists("/lib64"):
-            idx_ro = cmd.index("--ro-bind")
-            cmd[idx_ro:idx_ro] = ["--ro-bind", "/lib64", "/lib64"]
-    else:
-        cmd = ["python3", "-I", "-c", full_code]
+    if not bwrap:
+        return False, "Sandbox Bubblewrap (bwrap) indisponível; execução de Python bloqueada por segurança (fail-closed)."
+    cmd = [
+        bwrap,
+        "--unshare-all", "--die-with-parent", "--new-session",
+        "--clearenv",
+        "--setenv", "PATH", "/usr/bin:/bin",
+        "--setenv", "PYTHONIOENCODING", "utf-8",
+        "--setenv", "LANG", "C.UTF-8",
+        "--cap-drop", "ALL",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/lib", "/lib",
+        "--ro-bind", "/bin", "/bin",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--chdir", "/tmp",
+        "python3", "-I", "-c", full_code,
+    ]
+    if os.path.exists("/lib64"):
+        idx_ro = cmd.index("--ro-bind")
+        cmd[idx_ro:idx_ro] = ["--ro-bind", "/lib64", "/lib64"]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
         out = (proc.stdout or "").strip()
@@ -2551,8 +2589,15 @@ def structured_intent_route(user_prompt: str, cfg: dict) -> dict | None:
     return ollama_structured_json(user_prompt, schema, sys_msg, cfg, local_only=True)
 
 
+def _bounded_pow(a, b):
+    # Integer powers grow without limit; float powers raise OverflowError on their own.
+    if isinstance(a, int) and isinstance(b, int) and a.bit_length() * b > 4096:
+        raise ValueError("power too large")
+    return operator.pow(a, b)
+
+
 def safe_eval_math(expr: str):
-    ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv, ast.Pow: operator.pow, ast.USub: operator.neg, ast.Mod: operator.mod}
+    ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv, ast.Pow: _bounded_pow, ast.USub: operator.neg, ast.Mod: operator.mod}
     def _eval(node):
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
             return node.value
@@ -3906,10 +3951,23 @@ def _probe_peer_rtt(ip: str, port: int = MESH_TLS_PORT, expected_node_id: str = 
         t0 = time.monotonic()
         obs: dict = {}
         try:
+            pin = expected_pin
+            if scheme == "https" and tok and not pin:
+                # First contact: the token only leaves after the node proves it already knows it.
+                nonce = pysecrets.token_hex(16)
+                hello = _mesh_json(f"https://{host_url}:{port}/mesh/ping?nonce={nonce}", timeout=2.2, observed_out=obs)
+                pin = obs["sha256"]
+                if not hmac.compare_digest(str(hello.get("proof") or "").encode("utf-8"), _mesh_ping_proof(tok, nonce, pin).encode("utf-8")):
+                    MESH_PIN_ALERTS[pkey] = {
+                        "node_id": "", "addr": pkey, "ts": now_iso(),
+                        "error": f"{pkey} não provou conhecer o token da malha; token não enviado. Atualize o nó ou pareie com um convite savia-peer://.",
+                    }
+                    return None
+                t0 = time.monotonic()
             info = _mesh_json(
                 f"{scheme}://{host_url}:{port}/mesh/ping",
                 timeout=2.2,
-                expected_sha256=expected_pin if scheme == "https" else "",
+                expected_sha256=pin if scheme == "https" else "",
                 observed_out=obs if scheme == "https" else None,
                 headers=req_hdrs if (scheme == "https" or not req_tls) else None,
             )
@@ -4386,7 +4444,7 @@ def decide_approval(approval_id: str, decision: str, edited_body: str = None) ->
     if decision != "approve":
         item["status"], item["decided_at"] = "rejected", now_iso()
         save_approvals(items)
-        log_audit("Usuário", item.get("kind", "approval"), f"Descartou: {item['title']}", "NEGADO")
+        log_audit("Usuário", item.get("kind", "approval"), f"Descartou: {item.get('title') or item.get('action', '')}", "NEGADO")
         return {"ok": True, "item": item, "message": "Ação descartada."}
 
     cfg, secrets = load_config(), load_secrets()
@@ -4432,9 +4490,7 @@ def decide_approval(approval_id: str, decision: str, edited_body: str = None) ->
         log_audit("Usuário", "shell_exec", f"Aprovou comando (bwrap): {cmd}", "APROVADO")
         return {"ok": True, "item": item, "message": out[:2000]}
 
-    item["status"], item["decided_at"] = "approved", now_iso()
-    save_approvals(items)
-    return {"ok": True, "item": item, "message": "Aprovado."}
+    return {"ok": False, "error": "Tipo de aprovação desconhecido; nada foi executado."}
 
 
 # -------------------- Conversational Chat Handler --------------------
@@ -4901,7 +4957,7 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             "fetch_web_answer": fetch_web_answer,
             "savia_mcp": savia_mcp,
             "is_cancelled": is_run_cancelled,
-            "queue_approval": lambda src, act, det: add_approval({"source": src, "action": act, "detail": det}),
+            "queue_approval": add_mcp_approval,
             "docs_dir": DOCS_DIR,
         }
         sys_prompt = ((OS_EXECUTIVE_PROMPT + "\n\n") if allow_exec_tags else "") + base_sys + mcp_prompt + web_ctx
@@ -5100,13 +5156,7 @@ def execute_os_action(action: str, arg: str, source: str = "Chat") -> dict:
             call_args = {}
         res = savia_mcp.call_tool(srv_id, tool_name, call_args)
         if res.get("needs_approval"):
-            ap = add_approval({
-                "kind": "mcp_call",
-                "title": f"MCP {res.get('serverName', srv_id)} · {tool_name}",
-                "subtitle": "Ferramenta de escrita MCP aguardando revisão",
-                "body": json.dumps(call_args, ensure_ascii=False, indent=2),
-                "meta": {"serverId": srv_id, "toolName": tool_name, "arguments": call_args},
-            })
+            ap = add_mcp_approval(res)
             log_audit(source, "mcp_call", f"Revisão pendente: {srv_id}/{tool_name}", "PENDENTE")
             return {"kind": "approval_needed", "title": f"Confirmar ação MCP ({res.get('serverName', srv_id)})", "text": res.get("error", "Aprovação necessária."), "approval": ap}
         if res.get("blocked"):
@@ -5424,7 +5474,7 @@ def fm_list(loc: str) -> dict:
 
 def fm_preview(raw_path: str) -> dict:
     p = Path(raw_path).expanduser()
-    if not p.exists() or not p.is_file():
+    if _is_sensitive_path(p) or not p.exists() or not p.is_file():
         return {"kind": "meta"}
     kind, _ = _file_kind(p, False)
     if kind == "image":
@@ -5448,6 +5498,8 @@ def fm_preview(raw_path: str) -> dict:
 
 def fm_trash_move(raw_path: str) -> dict:
     src = Path(raw_path).expanduser()
+    if not _is_user_area(src):
+        return {"ok": False, "error": USER_AREA_ERROR}
     if not src.exists():
         return {"ok": False, "error": "Arquivo não encontrado."}
     TRASH_FILES.mkdir(parents=True, exist_ok=True)
@@ -5506,7 +5558,7 @@ def fm_empty_trash() -> dict:
 
 # -------------------- Distro Model Catalog & P2P Knowledge Store --------------------
 
-CATALOG_PATH = Path(WEB_ROOT) / "models-catalog.json"
+UI_CATALOG_PATH = Path(WEB_ROOT) / "models-catalog.json"
 P2P_DIR = STATE_DIR / "p2p-knowledge"
 P2P_CFG_PATH = CFG_DIR / "p2p.json"
 PULL_LOCK = threading.Lock()
@@ -5546,7 +5598,7 @@ def load_model_catalog() -> dict:
             {"id": "qwen2.5:1.5b", "name": "Qwen 2.5 1.5B", "family": "Qwen", "size_gb": 1.0, "min_ram_gb": 2, "tags": ["Fábrica"], "desc": "Modelo ultracompacto padrão."},
         ],
     }
-    raw = read_json(CATALOG_PATH, fallback)
+    raw = read_json(UI_CATALOG_PATH, fallback)
     ram_gb = get_system_ram_gb()
     disk_free = round(shutil.disk_usage(HOME).free / (1024 ** 3), 1)
     base = active_ollama_base()
@@ -5760,6 +5812,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
+        if length < 0:
+            raise ValueError("negative Content-Length")
         raw = self.rfile.read(min(length, 524288))
         return json.loads(raw.decode("utf-8")) if raw else {}
 
@@ -6174,13 +6228,18 @@ class Handler(BaseHTTPRequestHandler):
             if not expected_tok or not provided_tok or not hmac.compare_digest(provided_tok, expected_tok):
                 if provided_tok:
                     _record_auth_fail(cip)
-                self._json(200, {
+                hello = {
                     "ok": True,
                     "auth_required": True,
                     "protocol": "savia-mesh-v2",
                     "tls": is_tls,
                     "cert_sha256": cert_fp,
-                })
+                }
+                nonce = (qs.get("nonce") or [""])[0]
+                # Short tokens get no proof: it would allow guessing them offline.
+                if len(expected_tok) >= 16 and cert_fp and re.fullmatch(r"[0-9a-f]{32}", nonce):
+                    hello["proof"] = _mesh_ping_proof(expected_tok, nonce, cert_fp)
+                self._json(200, hello)
                 return
             models = ollama_models()
             chosen = pick_node_model(mcfg, models)
@@ -6749,6 +6808,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "errors": "empty or oversized solidity source"})
                 return
             ok_s, err_s = _compile_solidity_sandbox(code)
+            if ok_s is None:
+                self._json(503, {"error": err_s})
+                return
             self._json(200, {"ok": ok_s, "errors": "" if ok_s else err_s, "compiler": "solc-0.8.24"})
             return
 
@@ -7129,22 +7191,21 @@ class Handler(BaseHTTPRequestHandler):
             raw_name = str(data.get("name", "")).strip()
             content = str(data.get("content", ""))
             if raw_path:
-                target = Path(raw_path).expanduser().resolve()
+                target = Path(raw_path).expanduser()
             elif raw_name:
                 safe_name = Path(raw_name).name
                 if not safe_name or safe_name in (".", ".."):
                     self._json(400, {"ok": False, "error": "Nome de arquivo inválido."})
                     return
                 DOCS_DIR.mkdir(parents=True, exist_ok=True)
-                target = (DOCS_DIR / safe_name).resolve()
+                target = DOCS_DIR / safe_name
             else:
                 self._json(400, {"ok": False, "error": "Informe path ou name."})
                 return
-            try:
-                target.relative_to(HOME.resolve())
-            except ValueError:
-                self._json(403, {"ok": False, "error": "Salvamento permitido apenas dentro da sua pasta pessoal."})
+            if not _is_user_area(target):
+                self._json(403, {"ok": False, "error": USER_AREA_ERROR})
                 return
+            target = target.resolve()
             if _is_sensitive_path(target):
                 self._json(403, {"ok": False, "error": "Escrita bloqueada em caminho sensível do sistema."})
                 return
@@ -7230,7 +7291,6 @@ class Handler(BaseHTTPRequestHandler):
                 str(data.get("serverId") or ""),
                 str(data.get("toolName") or ""),
                 data.get("arguments") if isinstance(data.get("arguments"), dict) else {},
-                bypass_review=bool(data.get("bypassReview", False)),
             )
             self._json(200 if res.get("ok") else 400, res)
             return
@@ -7278,6 +7338,9 @@ class Handler(BaseHTTPRequestHandler):
             p = Path(str(data.get("path", ""))).expanduser()
             if not p.exists() or not p.is_file():
                 self._json(404, {"ok": False, "error": "Arquivo não encontrado."})
+                return
+            if not _is_user_area(p):
+                self._json(403, {"ok": False, "error": USER_AREA_ERROR})
                 return
             out = p.with_suffix(".docx")
             try:
@@ -7327,6 +7390,9 @@ class Handler(BaseHTTPRequestHandler):
             if not name or name in (".", ".."):
                 self._json(400, {"ok": False, "error": "Nome inválido."})
                 return
+            if not _is_user_area(parent / name):
+                self._json(403, {"ok": False, "error": USER_AREA_ERROR})
+                return
             try:
                 (parent / name).mkdir(parents=False, exist_ok=False)
                 self._json(200, {"ok": True})
@@ -7341,6 +7407,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": "Nome inválido."})
                 return
             dst = src.parent / new_name
+            if not (_is_user_area(src) and _is_user_area(dst)):
+                self._json(403, {"ok": False, "error": USER_AREA_ERROR})
+                return
             try:
                 src.rename(dst)
                 self._json(200, {"ok": True, "new_path": str(dst)})
@@ -7350,6 +7419,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/files/duplicate":
             src = Path(str(data.get("path", ""))).expanduser()
+            if not _is_user_area(src):
+                self._json(403, {"ok": False, "error": USER_AREA_ERROR})
+                return
             if not src.exists():
                 self._json(404, {"ok": False, "error": "Não encontrado."})
                 return
@@ -7359,7 +7431,7 @@ class Handler(BaseHTTPRequestHandler):
                 dst = src.parent / f"{src.stem} (cópia {i}){src.suffix}"
                 i += 1
             try:
-                shutil.copytree(src, dst) if src.is_dir() else shutil.copy2(src, dst)
+                shutil.copytree(src, dst, symlinks=True) if src.is_dir() else shutil.copy2(src, dst)
                 self._json(200, {"ok": True, "new_path": str(dst)})
             except Exception as e:
                 self._json(400, {"ok": False, "error": str(e)})
@@ -7375,7 +7447,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/files/delete_permanent":
             p = Path(str(data.get("path", ""))).expanduser().resolve()
-            if str(p).startswith(str(TRASH_FILES.resolve())):
+            if TRASH_FILES.resolve() in p.parents:
                 if p.is_dir() and not p.is_symlink():
                     shutil.rmtree(p, ignore_errors=True)
                 else:

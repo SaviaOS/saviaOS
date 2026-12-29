@@ -452,11 +452,7 @@ def run_react_mcp_loop(
         pending_approval = [r for _, r in results if r.get("needs_approval")]
         if pending_approval:
             pa = pending_approval[0]
-            host_hooks["queue_approval"](
-                pa.get("serverName", "MCP"),
-                f"mcp:{pa.get('serverId')}/{pa.get('toolName')}",
-                json.dumps(pa.get("arguments") or {}, ensure_ascii=False)[:180],
-            )
+            host_hooks["queue_approval"](pa)
             return (
                 True,
                 f"Ação de escrita **{pa.get('toolName')}** no conector **{pa.get('serverName')}** enviada para a fila de **Aprovações** (modo Pedir Revisão).",
