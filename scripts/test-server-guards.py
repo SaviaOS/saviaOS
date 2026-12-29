@@ -132,6 +132,35 @@ def test_file_manager_and_editor_still_work(ctx):
     assert body["ok"] and (ctx.docs / "final.md").read_text() == "v2", body
 
 
+def test_export_does_not_follow_planted_symlink(ctx):
+    fake = ctx.home / "fakebin"
+    fake.mkdir()
+    (fake / "pandoc").write_text('#!/bin/sh\nprintf CONVERTED > "$3"\n')
+    (fake / "pandoc").chmod(0o755)
+    bashrc = ctx.home / ".bashrc"
+    bashrc.write_text("original")
+    for name in ("note.md", "plain.md"):
+        (ctx.docs / name).write_text("x")
+    (ctx.docs / "note.docx").symlink_to(bashrc)
+    old_path = os.environ["PATH"]
+    os.environ["PATH"] = f"{fake}:{old_path}"
+    try:
+        code, _ = api(ctx, "/api/docs/export-docx", {"path": str(ctx.docs / "note.md")})
+        assert code == 403 and bashrc.read_text() == "original", (code, bashrc.read_text())
+        code, body = api(ctx, "/api/docs/export-docx", {"path": str(ctx.docs / "plain.md")})
+        assert code == 200 and (ctx.docs / "plain.docx").read_text() == "CONVERTED", body
+    finally:
+        os.environ["PATH"] = old_path
+
+
+def test_duplicate_does_not_follow_planted_symlink(ctx):
+    (ctx.docs / "r.txt").write_text("payload")
+    (ctx.docs / "r (cópia).txt").symlink_to(ctx.home / ".profile")
+    _, body = api(ctx, "/api/files/duplicate", {"path": str(ctx.docs / "r.txt")})
+    assert not (ctx.home / ".profile").exists(), "wrote through the symlink"
+    assert body["ok"] and Path(body["new_path"]).name == "r (cópia 2).txt", body
+
+
 def test_permanent_delete_stays_in_trash(ctx):
     trash = ctx.mod.TRASH_FILES
     trash.mkdir(parents=True, exist_ok=True)
@@ -238,6 +267,79 @@ def test_approvals_queued_by_older_versions(ctx):
     assert body["ok"], body
 
 
+def queued_call(ctx, tool="delete_item") -> str:
+    return ctx.mod.add_mcp_approval({"serverId": "srv1", "serverName": "Srv", "toolName": tool, "arguments": {"n": 1}})["id"]
+
+
+def test_approval_runs_once_and_keeps_other_changes(ctx):
+    mod, calls, started, release = ctx.mod, [], threading.Event(), threading.Event()
+
+    def slow_tool(*a, **k):
+        calls.append(a)
+        started.set()
+        release.wait(5)
+        return {"ok": True, "text": "done"}
+
+    mod.savia_mcp.call_tool = slow_tool
+    aid, other = queued_call(ctx), queued_call(ctx)
+    first = threading.Thread(target=mod.decide_approval, args=(aid, "approve"))
+    first.start()
+    assert started.wait(5)
+    second = threading.Thread(target=mod.decide_approval, args=(aid, "approve"))
+    second.start()
+    second.join(1)
+    mod.decide_approval(other, "reject")
+    late = queued_call(ctx)
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert len(calls) == 1, f"one approval ran {len(calls)} times"
+    status = {a["id"]: a["status"] for a in mod.load_approvals()}
+    assert status == {aid: "executed", other: "rejected", late: "pending"}, status
+
+
+def test_failed_email_approval_can_be_retried(ctx):
+    ctx.mod.send_real_email = lambda *a: (False, "smtp down")
+    aid = ctx.mod.add_approval({"kind": "email_reply", "title": "t", "body": "b", "meta": {"to": "x@example.com"}})["id"]
+    assert ctx.mod.decide_approval(aid, "approve")["ok"] is False
+    ctx.mod.send_real_email = lambda *a: (True, "sent")
+    assert ctx.mod.decide_approval(aid, "approve")["message"] == "sent"
+
+
+def test_edited_approval_is_what_runs(ctx):
+    mod, calls = ctx.mod, fake_mcp(ctx)
+    aid = queued_call(ctx)
+    for bad in ("not json", "[1]"):
+        assert mod.decide_approval(aid, "approve", bad)["ok"] is False and not calls
+    assert mod.decide_approval(aid, "approve", '{"n": 0}')["ok"]
+    assert calls == [{"name": "delete_item", "arguments": {"n": 0}}], calls
+    ran = []
+    mod._run_shell_in_bwrap = lambda cmd, **k: ran.append(cmd) or (True, "")
+    mod._write_document = lambda prompt: ran.append(prompt) or ("/x/doc.md", "")
+    for kind, key in (("shell_cmd", "cmd"), ("create_doc", "prompt")):
+        aid = mod.add_approval({"kind": kind, "title": "t", "body": "old", "meta": {key: "old"}})["id"]
+        mod.decide_approval(aid, "approve", f"new {key}")
+    assert ran == ["new cmd", "new prompt"], ran
+
+
+def test_short_cluster_tokens(ctx):
+    mod = ctx.mod
+    invite = "savia-peer://10.0.0.9:7778#sha256=" + "a" * 64 + "&token=short"
+    for payload in ({"cluster_token": "short"}, {"pair_invite": invite}):
+        code, body = api(ctx, "/api/settings/mesh", payload)
+        assert code == 400 and "16" in body["error"], (code, body)
+        assert mod.load_mesh_cfg()["cluster_token"] == "" and not mod.load_mesh_cfg()["manual_peers"]
+    for tok in (TOKEN, ""):
+        code, _ = api(ctx, "/api/settings/mesh", {"cluster_token": tok})
+        assert code == 200 and mod.load_mesh_cfg()["cluster_token"] == tok
+    # A short token saved by an older version gets the real reason, not "update the node".
+    mod.save_mesh_cfg({**mod.load_mesh_cfg(), "cluster_token": "short"})
+    mod._mesh_json = lambda url, observed_out=None, **k: observed_out.update(sha256="b" * 64) or {"auth_required": True}
+    assert mod._probe_peer_rtt("127.0.0.1", 7778) is None
+    msg = mod.MESH_PIN_ALERTS["127.0.0.1:7778"]["error"]
+    assert "16" in msg and "Atualize o nó" not in msg, msg
+
+
 def queue_hook(mod):
     """The queue_approval hook exactly as handle_chat_message builds it."""
     line = next(ln for ln in SERVER_PY.read_text(encoding="utf-8").splitlines() if '"queue_approval":' in ln)
@@ -307,6 +409,22 @@ def test_mesh_token_only_goes_to_proven_nodes(ctx):
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def test_no_http_fallback_for_the_mesh_token(ctx):
+    seen = []
+
+    class PlainHttpPeer(QuietHandler):
+        def do_GET(self):
+            seen.append(self.headers.get("X-Savia-Token"))
+            self.reply({"node_id": "savia-rogue1", "share_compute": True, "models": ["m"]})
+
+    port = serve(http.server.ThreadingHTTPServer(("127.0.0.1", 0), PlainHttpPeer))
+    ctx.mod.save_mesh_cfg({**ctx.mod.load_mesh_cfg(), "cluster_token": TOKEN, "require_tls": False})
+    info = ctx.mod._probe_peer_rtt("127.0.0.1", port)
+    assert not any(seen), "token sent over plain HTTP"
+    # An accepted peer would get the token and the prompt later, through /mesh/infer.
+    assert info is None, "accepted an unproven HTTP peer"
 
 
 def main() -> int:

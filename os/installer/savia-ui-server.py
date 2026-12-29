@@ -1490,12 +1490,11 @@ def save_approvals(items: list) -> None:
 
 
 def add_approval(item: dict) -> dict:
-    items = load_approvals()
     item.setdefault("id", uuid.uuid4().hex[:10])
     item.setdefault("created_at", now_iso())
     item.setdefault("status", "pending")
-    items.insert(0, item)
-    save_approvals(items)
+    with STATE_LOCK:
+        save_approvals([item] + load_approvals())
     return item
 
 
@@ -2106,6 +2105,11 @@ def _verify_udp_beacon(raw: bytes, token: str, max_skew_s: int = 30) -> dict | N
         return obj
     except Exception:
         return None
+
+
+# Below this the ping proof would let anyone who reaches the port guess the token offline.
+MIN_CLUSTER_TOKEN_LEN = 16
+SHORT_TOKEN_ERROR = f"O token da malha precisa de pelo menos {MIN_CLUSTER_TOKEN_LEN} caracteres. Gere um novo token e use o mesmo em todos os nós."
 
 
 def _mesh_ping_proof(token: str, nonce: str, cert_sha256: str) -> str:
@@ -3932,7 +3936,6 @@ def call_llm(
 def _probe_peer_rtt(ip: str, port: int = MESH_TLS_PORT, expected_node_id: str = "") -> dict | None:
     mcfg = load_mesh_cfg()
     tok = str(mcfg.get("cluster_token") or "").strip()
-    req_tls = bool(mcfg.get("require_tls", True))
     pins = dict(mcfg.get("peer_pins") or {})
     trusted = dict(mcfg.get("trusted_peers") or {})
     host_url = _format_host_for_url(ip)
@@ -3944,8 +3947,9 @@ def _probe_peer_rtt(ip: str, port: int = MESH_TLS_PORT, expected_node_id: str = 
         nid_pin = str((trusted.get(expected_node_id) or {}).get("cert_sha256") or pins.get(f"node:{expected_node_id}") or "").strip().lower().replace(":", "")
     addr_pin = str(pins.get(pkey) or pins.get(raw_pkey) or "").strip().lower().replace(":", "")
     expected_pin = nid_pin or addr_pin
-    # Nunca faz downgrade silencioso para HTTP se require_tls=True (padrão) ou se já houver pin TLS!
-    schemes = ("https",) if (req_tls or expected_pin) else ("https", "http")
+    # Never plain HTTP, even with require_tls off: without a certificate the peer cannot be proven,
+    # and an accepted peer later receives the token and the prompts through /mesh/infer.
+    schemes = ("https",)
     req_hdrs = {"X-Savia-Token": tok} if tok else None
     for scheme in schemes:
         t0 = time.monotonic()
@@ -3953,6 +3957,9 @@ def _probe_peer_rtt(ip: str, port: int = MESH_TLS_PORT, expected_node_id: str = 
         try:
             pin = expected_pin
             if scheme == "https" and tok and not pin:
+                if len(tok) < MIN_CLUSTER_TOKEN_LEN:
+                    MESH_PIN_ALERTS[pkey] = {"node_id": "", "addr": pkey, "ts": now_iso(), "error": SHORT_TOKEN_ERROR}
+                    return None
                 # First contact: the token only leaves after the node proves it already knows it.
                 nonce = pysecrets.token_hex(16)
                 hello = _mesh_json(f"https://{host_url}:{port}/mesh/ping?nonce={nonce}", timeout=2.2, observed_out=obs)
@@ -3969,7 +3976,7 @@ def _probe_peer_rtt(ip: str, port: int = MESH_TLS_PORT, expected_node_id: str = 
                 timeout=2.2,
                 expected_sha256=pin if scheme == "https" else "",
                 observed_out=obs if scheme == "https" else None,
-                headers=req_hdrs if (scheme == "https" or not req_tls) else None,
+                headers=req_hdrs,
             )
             rtt = round((time.monotonic() - t0) * 1000.0, 1)
             if info.get("auth_required") and not info.get("node_id"):
@@ -4432,28 +4439,59 @@ def _write_document(prompt: str) -> tuple[str, str]:
     return out_path, md_body
 
 
+def _apply_approval_edit(item: dict, body: str) -> str:
+    """Leva o texto editado para o campo que será executado. Retorna o erro, ou vazio."""
+    kind, meta = item.get("kind"), item.setdefault("meta", {})
+    if kind == "mcp_call":
+        try:
+            args = json.loads(body)
+        except (TypeError, ValueError):
+            args = None
+        if not isinstance(args, dict):
+            return "Os argumentos editados precisam ser um objeto JSON válido."
+        meta["arguments"] = args
+    elif kind == "shell_cmd":
+        meta["cmd"] = str(body)
+    elif kind == "create_doc":
+        meta["prompt"] = str(body)
+    item["body"] = body
+    return ""
+
+
 def decide_approval(approval_id: str, decision: str, edited_body: str = None) -> dict:
-    items = load_approvals()
-    item = next((a for a in items if a["id"] == approval_id), None)
-    if not item:
-        return {"ok": False, "error": "Item não encontrado."}
-    if item.get("status") != "pending":
-        return {"ok": True, "item": item, "message": "Já processado."}
-    if edited_body is not None:
-        item["body"] = edited_body
-    if decision != "approve":
-        item["status"], item["decided_at"] = "rejected", now_iso()
+    with STATE_LOCK:
+        items = load_approvals()
+        item = next((a for a in items if a["id"] == approval_id), None)
+        if not item:
+            return {"ok": False, "error": "Item não encontrado."}
+        if item.get("status") != "pending":
+            return {"ok": True, "item": item, "message": "Já processado."}
+        if edited_body is not None:
+            err = _apply_approval_edit(item, edited_body) if decision == "approve" else ""
+            if err:
+                return {"ok": False, "error": err}
+        # Claimed on disk before running, so a second request cannot run it again.
+        item["status"], item["decided_at"] = ("executing" if decision == "approve" else "rejected"), now_iso()
         save_approvals(items)
+    if decision != "approve":
         log_audit("Usuário", item.get("kind", "approval"), f"Descartou: {item.get('title') or item.get('action', '')}", "NEGADO")
         return {"ok": True, "item": item, "message": "Ação descartada."}
+    try:
+        return _execute_approval(item)
+    finally:
+        if item["status"] == "executing":  # raised midway: the effect is unknown, so no automatic retry
+            item["status"] = "error"
+        with STATE_LOCK:
+            save_approvals([item if a["id"] == approval_id else a for a in load_approvals()])
 
+
+def _execute_approval(item: dict) -> dict:
     cfg, secrets = load_config(), load_secrets()
     kind = item.get("kind")
     if kind == "mcp_call":
         meta = item.get("meta", {})
         res = savia_mcp.call_tool(meta.get("serverId", ""), meta.get("toolName", ""), meta.get("arguments") or {}, bypass_review=True)
         item["status"], item["decided_at"] = ("executed" if res.get("ok") else "error"), now_iso()
-        save_approvals(items)
         log_audit("Usuário", "mcp_call", f"{meta.get('serverId')}/{meta.get('toolName')}", "PERMITIDO" if res.get("ok") else "ERRO")
         return {"ok": bool(res.get("ok")), "item": item, "message": res.get("text") or res.get("error") or "Executado."}
     if kind == "email_reply":
@@ -4463,17 +4501,16 @@ def decide_approval(approval_id: str, decision: str, edited_body: str = None) ->
         else:
             ok, msg = send_real_email(meta.get("to", ""), meta.get("subject", ""), item.get("body", ""), cfg, secrets)
             if not ok:
+                item["status"] = "pending"
                 return {"ok": False, "error": msg}
             item["result"] = msg
         item["status"], item["decided_at"] = "approved", now_iso()
-        save_approvals(items)
         log_audit("Usuário", "email_send", f"Aprovou envio para {meta.get('to')}", "APROVADO")
         return {"ok": True, "item": item, "message": item["result"]}
 
     if kind == "create_doc":
         out_path, preview = _write_document(item.get("meta", {}).get("prompt", item["title"]))
         item["status"], item["decided_at"], item["result"] = "approved", now_iso(), f"Documento salvo em {Path(out_path).name}"
-        save_approvals(items)
         log_audit("Usuário", "files_write", f"Aprovou criação de {Path(out_path).name}", "APROVADO")
         return {"ok": True, "item": item, "message": item["result"], "path": out_path, "preview": preview}
 
@@ -4482,14 +4519,13 @@ def decide_approval(approval_id: str, decision: str, edited_body: str = None) ->
         ok_sh, out = _run_shell_in_bwrap(cmd, perms=load_permissions(), timeout=20)
         if not ok_sh:
             item["status"], item["decided_at"], item["result"] = "rejected", now_iso(), out[:2000]
-            save_approvals(items)
             log_audit("Usuário", "shell_exec", f"Bloqueado na sandbox: {cmd}", "BLOQUEADO")
             return {"ok": False, "error": out}
         item["status"], item["decided_at"], item["result"] = "approved", now_iso(), out[:2000]
-        save_approvals(items)
         log_audit("Usuário", "shell_exec", f"Aprovou comando (bwrap): {cmd}", "APROVADO")
         return {"ok": True, "item": item, "message": out[:2000]}
 
+    item["status"] = "pending"
     return {"ok": False, "error": "Tipo de aprovação desconhecido; nada foi executado."}
 
 
@@ -6236,8 +6272,7 @@ class Handler(BaseHTTPRequestHandler):
                     "cert_sha256": cert_fp,
                 }
                 nonce = (qs.get("nonce") or [""])[0]
-                # Short tokens get no proof: it would allow guessing them offline.
-                if len(expected_tok) >= 16 and cert_fp and re.fullmatch(r"[0-9a-f]{32}", nonce):
+                if len(expected_tok) >= MIN_CLUSTER_TOKEN_LEN and cert_fp and re.fullmatch(r"[0-9a-f]{32}", nonce):
                     hello["proof"] = _mesh_ping_proof(expected_tok, nonce, cert_fp)
                 self._json(200, hello)
                 return
@@ -6641,6 +6676,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/settings/mesh":
             mcfg = load_mesh_cfg()
+            for new_tok in (str(data.get("cluster_token") or "").strip(), _parse_peer_invite(str(data.get("pair_invite") or ""))["token"]):
+                if new_tok and len(new_tok) < MIN_CLUSTER_TOKEN_LEN:
+                    self._json(400, {"ok": False, "error": SHORT_TOKEN_ERROR})
+                    return
             if data.get("generate_token"):
                 mcfg["cluster_token"] = pysecrets.token_hex(24)
             if "share_compute" in data:
@@ -7343,6 +7382,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(403, {"ok": False, "error": USER_AREA_ERROR})
                 return
             out = p.with_suffix(".docx")
+            if not _is_user_area(out):
+                self._json(403, {"ok": False, "error": USER_AREA_ERROR})
+                return
             try:
                 proc = subprocess.run(["pandoc", str(p), "-o", str(out)], capture_output=True, text=True, timeout=20)
                 if proc.returncode != 0:
@@ -7427,9 +7469,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             dst = src.parent / f"{src.stem} (cópia){src.suffix}"
             i = 2
-            while dst.exists():
+            while os.path.lexists(dst):
                 dst = src.parent / f"{src.stem} (cópia {i}){src.suffix}"
                 i += 1
+            if not _is_user_area(dst):
+                self._json(403, {"ok": False, "error": USER_AREA_ERROR})
+                return
             try:
                 shutil.copytree(src, dst, symlinks=True) if src.is_dir() else shutil.copy2(src, dst)
                 self._json(200, {"ok": True, "new_path": str(dst)})
