@@ -133,8 +133,8 @@ def ensure_local_api_token() -> str:
             fh.write(tok + "\n")
         os.replace(tmp, LOCAL_TOKEN_PATH)
         os.chmod(LOCAL_TOKEN_PATH, 0o600)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[auth] token local não persistido em {LOCAL_TOKEN_PATH}: {e}", file=sys.stderr)
     finally:
         if lock_fd >= 0:
             os.close(lock_fd)
@@ -7529,7 +7529,10 @@ class SafeTLSHTTPServer(ThreadingHTTPServer):
         # Loopback é compartilhado por todos os usuários da máquina: na UI/API local só entra o dono do servidor
         if self._mesh_only or not _is_loopback_ip(client_address[0]):
             return True
-        return _peer_is_same_user(client_address, request.getsockname())
+        if _peer_is_same_user(client_address, request.getsockname()):
+            return True
+        print(f"[auth] conexão local recusada (outro UID): porta {client_address[1]}", file=sys.stderr)
+        return False
 
     def process_request_thread(self, request, client_address):
         if self._tls_ctx is not None:
