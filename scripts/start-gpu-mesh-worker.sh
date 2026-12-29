@@ -23,7 +23,9 @@ fi
 
 if ! curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
   echo "==> Iniciando Ollama local com aceleração GPU + Flash Attention + KV Cache q8_0..."
-  OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve >/tmp/savia-gpu-ollama.log 2>&1 &
+  LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/saviaos"
+  mkdir -p "$LOG_DIR" && chmod 700 "$LOG_DIR"
+  OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve >"${LOG_DIR}/gpu-ollama.log" 2>&1 &
   sleep 2
 fi
 
@@ -48,16 +50,17 @@ if [[ -z "$TOKEN" && -f "$MESH_JSON" ]]; then
 fi
 if [[ -z "$TOKEN" ]]; then
   TOKEN="$(openssl rand -hex 24)"
-  python3 - "$MESH_JSON" "$TOKEN" "$MODEL" <<'PY'
+  SAVIA_TOKEN="$TOKEN" python3 - "$MESH_JSON" "$MODEL" <<'PY'
 import json, os, sys
 from pathlib import Path
 p = Path(sys.argv[1])
 cur = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-cur["cluster_token"] = sys.argv[2]
+cur["cluster_token"] = os.environ["SAVIA_TOKEN"]
 cur["share_compute"] = True
-cur["model"] = sys.argv[3]
-p.write_text(json.dumps(cur, indent=2), encoding="utf-8")
-os.chmod(p, 0o600)
+cur["model"] = sys.argv[2]
+fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(cur, indent=2))
 PY
 fi
 

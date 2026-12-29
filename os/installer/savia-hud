@@ -128,7 +128,7 @@ def parse_args_target(args: list[str]) -> tuple[str, str]:
         elif a == "--voice":
             frag = "#voice"
         elif a == "--run" and i + 1 < len(args):
-            frag = f"#run={args[i + 1]}"
+            frag = f"#run={urllib.parse.quote(args[i + 1], safe='')}"
     return param, frag
 
 
@@ -236,6 +236,52 @@ class AiosWindowApp(Gtk.Application):
             self.webview.load_uri(self._target_url())
         return 0
 
+    _ALLOWED_UI_PATHS = {"", "/", "/index.html", "/settings", "/files", "/docs", "/tasks", "/inbox", "/store"}
+
+    def _open_external_url(self, uri: str) -> None:
+        try:
+            parsed = urllib.parse.urlparse(uri)
+            if parsed.scheme in ("http", "https") and parsed.netloc and not uri.startswith("-"):
+                import subprocess
+                subprocess.Popen(
+                    ["chromium", "--new-window", "--", uri],
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except Exception:
+            pass
+
+    def _on_decide_policy(self, _webview, decision, decision_type) -> bool:
+        try:
+            if decision_type not in (WebKit.PolicyDecisionType.NAVIGATION_ACTION, WebKit.PolicyDecisionType.NEW_WINDOW_ACTION):
+                return False
+            nav_action = decision.get_navigation_action()
+            req = nav_action.get_request()
+            uri = req.get_uri() if req is not None else ""
+            parsed = urllib.parse.urlparse(uri or "")
+            is_local_ui = (
+                decision_type == WebKit.PolicyDecisionType.NAVIGATION_ACTION
+                and parsed.scheme == "http"
+                and parsed.hostname == "127.0.0.1"
+                and parsed.port == 7777
+                and parsed.path in self._ALLOWED_UI_PATHS
+            )
+            if is_local_ui:
+                return False
+            if parsed.scheme in ("http", "https") and parsed.netloc:
+                if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+                    if nav_action.is_user_gesture() or decision_type == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION:
+                        self._open_external_url(uri)
+            decision.ignore()
+            return True
+        except Exception:
+            try:
+                decision.ignore()
+            except Exception:
+                pass
+            return True
+
     def do_activate(self) -> None:
         win = self.props.active_window
         if not win:
@@ -284,6 +330,25 @@ class AiosWindowApp(Gtk.Application):
             settings = webview.get_settings()
             settings.set_enable_javascript(True)
             settings.set_hardware_acceleration_policy(WebKit.HardwareAccelerationPolicy.NEVER)
+            for attr, val in (
+                ("set_enable_developer_extras", False),
+                ("set_allow_file_access_from_file_urls", False),
+                ("set_allow_universal_access_from_file_urls", False),
+                ("set_enable_dns_prefetching", False),
+            ):
+                fn = getattr(settings, attr, None)
+                if callable(fn):
+                    try:
+                        fn(val)
+                    except Exception:
+                        pass
+            webview.connect("decide-policy", self._on_decide_policy)
+            try:
+                ns = webview.get_network_session()
+                if ns is not None:
+                    ns.connect("download-started", lambda _s, d: d.cancel())
+            except Exception:
+                pass
             self._apply_theme()
             webview.load_uri(self._target_url())
 

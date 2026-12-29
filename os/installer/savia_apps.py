@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import configparser
 import os
+import re
 import shlex
+import stat
 import subprocess
 import threading
 import time
@@ -15,6 +17,10 @@ from pathlib import Path
 from typing import Any
 
 ICON_DIR = Path("/usr/local/share/saviaos/icons")
+
+_ALLOWED_ICON_EXTS = {".svg", ".png", ".xpm"}
+_MAX_ICON_BYTES = 2 * 1024 * 1024
+_MAX_ICON_CACHE = 512
 
 DESKTOP_DIRS = [
     Path.home() / ".local/share/applications",
@@ -261,7 +267,14 @@ def scan_desktop_entries(force: bool = False) -> list[dict[str, Any]]:
                 cmd_raw = (e.get("Exec") or "").strip()
                 if not name or not cmd_raw:
                     continue
-                parts = [p for p in shlex.split(cmd_raw) if not p.startswith("%")]
+                _FC_RE = re.compile(r"(?<!%)%[fFuUdDnNickvm]")
+                parts = []
+                for p in shlex.split(cmd_raw):
+                    if _FC_RE.fullmatch(p):
+                        continue
+                    cleaned = _FC_RE.sub("", p).replace("%%", "%")
+                    if cleaned and not cleaned.endswith("="):
+                        parts.append(cleaned)
                 if not parts:
                     continue
                 icon = (e.get("Icon") or "").strip()
@@ -315,18 +328,60 @@ def find_desktop_for_app_id(app_id: str) -> dict[str, Any] | None:
     return None
 
 
-def _search_icon_file_on_disk(icon_name: str) -> str:
-    if not icon_name:
+def _allowed_icon_prefixes() -> tuple[Path, ...]:
+    cands = [
+        ICON_DIR,
+        *ICON_ROOTS,
+        Path("/usr/share"),
+        Path("/usr/local/share"),
+        Path("/var/lib/flatpak"),
+        Path.home() / ".local/share/icons",
+        Path.home() / ".local/share/flatpak",
+        Path("/opt"),
+    ]
+    out: list[Path] = []
+    for c in cands:
+        try:
+            rp = c.resolve()
+            if rp not in out:
+                out.append(rp)
+        except OSError:
+            continue
+    return tuple(out)
+
+
+def _is_safe_icon_file(p: Path) -> str:
+    try:
+        rp = p.resolve()
+        if rp.suffix.lower() not in _ALLOWED_ICON_EXTS:
+            return ""
+        prefixes = _allowed_icon_prefixes()
+        if not any(rp.is_relative_to(root) for root in prefixes):
+            return ""
+        st = rp.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_ICON_BYTES:
+            return ""
+        return str(rp)
+    except OSError:
         return ""
-    # 1. Absolute path (original vendor icon directly referenced by .desktop!)
+
+
+def _search_icon_file_on_disk(icon_name: str) -> str:
+    if not icon_name or "\x00" in icon_name:
+        return ""
+    # 1. Absolute path (original vendor icon directly referenced by .desktop, strictly under allowed icon roots)
     if os.path.isabs(icon_name):
-        p = Path(icon_name)
-        if p.is_file():
-            return str(p)
+        safe = _is_safe_icon_file(Path(icon_name))
+        if safe:
+            return safe
         for ext in (".svg", ".png", ".xpm"):
-            cand = Path(icon_name + ext)
-            if cand.is_file():
-                return str(cand)
+            safe = _is_safe_icon_file(Path(icon_name + ext))
+            if safe:
+                return safe
+        return ""
+
+    # Reject path separators or traversal in relative icon names
+    if "/" in icon_name or "\\" in icon_name or ".." in icon_name:
         return ""
 
     # Clean potential extension for searching
@@ -342,9 +397,9 @@ def _search_icon_file_on_disk(icon_name: str) -> str:
         if root.name == "pixmaps":
             for nm in names_to_try:
                 for ext in (".svg", ".png", ".xpm"):
-                    cand = root / f"{nm}{ext}"
-                    if cand.is_file():
-                        return str(cand)
+                    safe = _is_safe_icon_file(root / f"{nm}{ext}")
+                    if safe:
+                        return safe
             continue
         for sub in ICON_SIZE_SUBDIRS:
             d = root / sub
@@ -352,16 +407,16 @@ def _search_icon_file_on_disk(icon_name: str) -> str:
                 continue
             for nm in names_to_try:
                 for ext in (".svg", ".png", ".xpm"):
-                    cand = d / f"{nm}{ext}"
-                    if cand.is_file():
-                        return str(cand)
+                    safe = _is_safe_icon_file(d / f"{nm}{ext}")
+                    if safe:
+                        return safe
     return ""
 
 
 def resolve_original_icon_path(icon_or_app_id: str) -> str:
     """Resolves the highest-quality original icon file path (SVG/PNG) for any app_id or icon name."""
     key = (icon_or_app_id or "").strip()
-    if not key:
+    if not key or "\x00" in key:
         return ""
     with _CACHE_LOCK:
         cached = _ICON_CACHE.get(key)
@@ -372,9 +427,7 @@ def resolve_original_icon_path(icon_or_app_id: str) -> str:
     # 1. SaviaOS native apps keep their signature squircle SVG
     builtin_svg = BUILTIN_SAVIA_ICONS.get(key) or BUILTIN_SAVIA_ICONS.get(key.lower())
     if builtin_svg:
-        p = ICON_DIR / builtin_svg
-        if p.is_file():
-            resolved = str(p)
+        resolved = _is_safe_icon_file(ICON_DIR / builtin_svg)
 
     # 2. Direct file/icon name search on disk
     if not resolved:
@@ -388,10 +441,10 @@ def resolve_original_icon_path(icon_or_app_id: str) -> str:
 
     # 4. Also check Chromium/Chrome fallback if no system icon was found
     if not resolved and key.lower() in ("chromium", "chromium-browser", "google-chrome"):
-        p = ICON_DIR / "browser.svg"
-        if p.is_file():
-            resolved = str(p)
+        resolved = _is_safe_icon_file(ICON_DIR / "browser.svg")
 
     with _CACHE_LOCK:
+        if len(_ICON_CACHE) >= _MAX_ICON_CACHE:
+            _ICON_CACHE.pop(next(iter(_ICON_CACHE)), None)
         _ICON_CACHE[key] = resolved
     return resolved

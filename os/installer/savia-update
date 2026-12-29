@@ -191,7 +191,7 @@ def backup_current(cur_ver: str) -> Path:
         shutil.rmtree(bdir)
     (bdir / "bin").mkdir(parents=True, exist_ok=True)
     (bdir / "share").mkdir(parents=True, exist_ok=True)
-    for b in ("saviaos", "savia-hud", "savia-topbar", "savia-dock", "savia-theme", "savia-launchpad", "savia-update"):
+    for b in ("saviaos", "savia-hud", "savia-topbar", "savia-dock", "savia-theme", "savia-launchpad", "savia-update", "savia-notifyd", "savia-app-install"):
         src = Path("/usr/local/bin") / b
         if src.exists() and not src.is_symlink():
             shutil.copy2(src, bdir / "bin" / b)

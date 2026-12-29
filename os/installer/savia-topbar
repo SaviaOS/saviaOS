@@ -546,32 +546,35 @@ def load_menu_icon(name: str, size: int = 15, tone: str = "default") -> Gtk.Imag
     return Gtk.Image.new_from_pixbuf(pix) if pix is not None else None
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def pixbuf_from_sni(props: dict, size: int = 17) -> GdkPixbuf.Pixbuf | None:
+    import stat as _stat
     icon_name = str(props.get("IconName", "") or "")
     theme_path = str(props.get("IconThemePath", "") or "")
-
-    # 1. Caminho absoluto no IconName
-    if icon_name and os.path.isabs(icon_name) and os.path.exists(icon_name):
+    def _safe_load_icon(p: Path) -> GdkPixbuf.Pixbuf | None:
         try:
-            return GdkPixbuf.Pixbuf.new_from_file_at_scale(icon_name, size, size, True)
+            st = p.stat()
+            if not _stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+                return None
+            return GdkPixbuf.Pixbuf.new_from_file_at_scale(str(p), size, size, True)
         except Exception:
-            pass
+            return None
 
-    # 2. Busca no IconThemePath fornecido pelo app
-    if icon_name and theme_path and os.path.isdir(theme_path):
+    # 1. Caminho absoluto no IconName (somente arquivo regular <= 2 MiB)
+    if icon_name and os.path.isabs(icon_name) and ".." not in icon_name:
+        pix = _safe_load_icon(Path(icon_name))
+        if pix is not None:
+            return pix
+
+    # 2. Busca direta no IconThemePath (sem rglob síncrono na main thread!)
+    if icon_name and theme_path and os.path.isdir(theme_path) and "/" not in icon_name and ".." not in icon_name and not any(c in icon_name for c in "*?["):
         for ext in ("svg", "png", "xpm"):
             cand = Path(theme_path) / f"{icon_name}.{ext}"
-            if cand.exists():
-                try:
-                    return GdkPixbuf.Pixbuf.new_from_file_at_scale(str(cand), size, size, True)
-                except Exception:
-                    pass
-        for cand in Path(theme_path).rglob(f"{icon_name}.*"):
-            if cand.suffix.lower() in (".svg", ".png", ".xpm"):
-                try:
-                    return GdkPixbuf.Pixbuf.new_from_file_at_scale(str(cand), size, size, True)
-                except Exception:
-                    pass
+            pix = _safe_load_icon(cand)
+            if pix is not None:
+                return pix
 
     # 3. Tema de icones GTK (Papirus-Dark / hicolor)
     if icon_name:
@@ -584,7 +587,7 @@ def pixbuf_from_sni(props: dict, size: int = 17) -> GdkPixbuf.Pixbuf | None:
     pixmaps = props.get("IconPixmap") or []
     best = None
     for w, h, raw in pixmaps:
-        if w > 0 and h > 0 and len(raw) == w * h * 4:
+        if 0 < w <= 512 and 0 < h <= 512 and len(raw) == w * h * 4:
             if best is None or (w >= size and (best[0] < size or w < best[0])) or (best[0] < size and w > best[0]):
                 best = (w, h, raw)
     if best is not None:
@@ -680,9 +683,11 @@ class TrayItemWidget:
         except Exception:
             pass
 
-    def _build_dbus_menu(self, children: list) -> Gtk.Menu:
+    def _build_dbus_menu(self, children: list, depth: int = 0) -> Gtk.Menu:
         menu = Gtk.Menu()
-        for child in children:
+        if depth > 5:
+            return menu
+        for child in children[:100]:
             item_id, props, subchildren = child
             if props.get("visible", True) is False:
                 continue
@@ -703,7 +708,7 @@ class TrayItemWidget:
 
             mi.set_sensitive(bool(props.get("enabled", True)))
             if subchildren:
-                mi.set_submenu(self._build_dbus_menu(subchildren))
+                mi.set_submenu(self._build_dbus_menu(subchildren, depth + 1))
             else:
                 mi.connect("activate", lambda _w, iid=item_id: self._send_menu_event(iid))
             menu.append(mi)
@@ -1116,7 +1121,7 @@ class EventsPopover(Gtk.Window):
                     headers=hdrs,
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=30) as r:
+                with _NO_PROXY_OPENER.open(req, timeout=30) as r:
                     d = json.loads(r.read().decode("utf-8", "replace"))
                     reply = str(d.get("reply") or "").strip()
             except Exception:
@@ -1494,8 +1499,11 @@ class AiosTopBar(Gtk.Window):
 
     def _on_reload_signal(self) -> bool:
         # Após um OTA o binário no disco é outro: troca o processo sem precisar de novo login
-        if os.stat(__file__).st_mtime != _STARTED_MTIME:
-            os.execv(__file__, sys.argv)
+        try:
+            if os.stat(__file__).st_mtime != _STARTED_MTIME:
+                os.execv(__file__, sys.argv)
+        except OSError:
+            pass
         return self._apply_theme()
 
     def _apply_theme(self) -> bool:
@@ -1513,22 +1521,6 @@ class AiosTopBar(Gtk.Window):
         return True
 
     def _test_open_first_tray(self) -> bool:
-        probe = Path("/tmp/aios-test-menu")
-        if probe.exists():
-            try:
-                target = probe.read_text(encoding="utf-8").strip().lower()
-                probe.unlink(missing_ok=True)
-                mapping = {
-                    "aios": (self.brand_btn, self._menu_aios),
-                    "files": (self.files_btn, self._menu_files),
-                    "terminal": (self.term_btn, self._menu_terminal),
-                }
-                if target in mapping:
-                    btn, fn = mapping[target]
-                    self.popup_under_button(btn, self._build_menu(fn()), align_right=False)
-                    return True
-            except Exception:
-                pass
         if self.tray_items:
             first = next(iter(self.tray_items.values()))
             first.open_dropdown(None)
@@ -1655,14 +1647,14 @@ class AiosTopBar(Gtk.Window):
 
     def _fetch_runs(self) -> dict:
         try:
-            with urllib.request.urlopen("http://127.0.0.1:7777/api/runs", timeout=0.6) as r:
+            with _NO_PROXY_OPENER.open("http://127.0.0.1:7777/api/runs", timeout=0.6) as r:
                 return json.loads(r.read().decode("utf-8"))
         except Exception:
             return {"running": 0, "runs": []}
 
     def _fetch_inbox(self) -> dict:
         try:
-            with urllib.request.urlopen("http://127.0.0.1:7777/api/inbox", timeout=0.8) as r:
+            with _NO_PROXY_OPENER.open("http://127.0.0.1:7777/api/inbox", timeout=0.8) as r:
                 return json.loads(r.read().decode("utf-8"))
         except Exception:
             return {"pending_count": 0, "messages": [], "notifyd_active": False}
@@ -1727,7 +1719,7 @@ class AiosTopBar(Gtk.Window):
 
     def _fetch_audio_mixer(self) -> dict:
         try:
-            with urllib.request.urlopen("http://127.0.0.1:7777/api/audio/mixer", timeout=0.8) as r:
+            with _NO_PROXY_OPENER.open("http://127.0.0.1:7777/api/audio/mixer", timeout=0.8) as r:
                 return json.loads(r.read().decode("utf-8"))
         except Exception:
             return {"master": {"volume": 50, "muted": False}, "streams": [], "saved_rules": []}
@@ -1747,7 +1739,7 @@ class AiosTopBar(Gtk.Window):
                 headers=hdrs,
                 method="POST",
             )
-            urllib.request.urlopen(req, timeout=1.0).read()
+            _NO_PROXY_OPENER.open(req, timeout=1.0).read()
         except Exception:
             pass
 

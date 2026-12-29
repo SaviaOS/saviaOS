@@ -157,6 +157,10 @@ def _reply_btn_label() -> str:
     }.get(lg, "Responder na Savia")
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_FWD_QUEUE = None
+
+
 def _forward_to_inbox(payload: dict) -> None:
     try:
         hdrs = {"Content-Type": "application/json"}
@@ -172,8 +176,27 @@ def _forward_to_inbox(payload: dict) -> None:
             headers=hdrs,
             method="POST",
         )
-        urllib.request.urlopen(req, timeout=2.0).read()
+        _NO_PROXY_OPENER.open(req, timeout=2.0).read()
     except Exception:
+        pass
+
+
+def _enqueue_forward(payload: dict) -> None:
+    import queue
+    global _FWD_QUEUE
+    if _FWD_QUEUE is None:
+        _FWD_QUEUE = queue.Queue(maxsize=64)
+        def _worker():
+            while True:
+                item = _FWD_QUEUE.get()
+                try:
+                    _forward_to_inbox(item)
+                finally:
+                    _FWD_QUEUE.task_done()
+        threading.Thread(target=_worker, daemon=True).start()
+    try:
+        _FWD_QUEUE.put_nowait(payload)
+    except queue.Full:
         pass
 
 
@@ -183,6 +206,7 @@ class SaviaNotifyDaemon:
         self._toast_win: Gtk.Window | None = None
         self._toast_timer: int | None = None
         self._css_prov = Gtk.CssProvider()
+        self._css_attached = False
         self._apply_theme()
 
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -205,8 +229,11 @@ class SaviaNotifyDaemon:
 
     def _on_reload_signal(self) -> bool:
         # Após um OTA o binário no disco é outro: troca o processo sem precisar de novo login
-        if os.stat(__file__).st_mtime != _STARTED_MTIME:
-            os.execv(__file__, sys.argv)
+        try:
+            if os.stat(__file__).st_mtime != _STARTED_MTIME:
+                os.execv(__file__, sys.argv)
+        except OSError:
+            pass
         return self._apply_theme()
 
     def _apply_theme(self) -> bool:
@@ -249,7 +276,9 @@ class SaviaNotifyDaemon:
         vis = screen.get_rgba_visual()
         if vis:
             win.set_visual(vis)
-        Gtk.StyleContext.add_provider_for_screen(screen, self._css_prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        if not self._css_attached:
+            Gtk.StyleContext.add_provider_for_screen(screen, self._css_prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+            self._css_attached = True
 
         GtkLayerShell.init_for_window(win)
         GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
@@ -305,7 +334,7 @@ class SaviaNotifyDaemon:
 
     def _on_method_call(self, _conn, _sender, _path, _iface, method, params, invocation) -> None:
         if method == "GetCapabilities":
-            invocation.return_value(GLib.Variant("(as)", (["body", "body-markup", "actions", "icon-static", "persistence"],)))
+            invocation.return_value(GLib.Variant("(as)", (["body", "actions", "icon-static", "persistence"],)))
             return
         if method == "GetServerInformation":
             invocation.return_value(GLib.Variant("(ssss)", ("Savia Notifications", "SaviaOS", "0.2", "1.2")))
@@ -330,13 +359,13 @@ class SaviaNotifyDaemon:
                     if isinstance(v, (str, int, float, bool)):
                         safe_hints[str(k)] = v
             payload = {
-                "app_name": str(app_name or ""),
-                "summary": str(summary or ""),
-                "body": str(body or ""),
-                "app_icon": str(app_icon or ""),
+                "app_name": str(app_name or "")[:80],
+                "summary": str(summary or "")[:200],
+                "body": str(body or "")[:2000],
+                "app_icon": str(app_icon or "")[:200],
                 "hints": safe_hints,
             }
-            threading.Thread(target=_forward_to_inbox, args=(payload,), daemon=True).start()
+            _enqueue_forward(payload)
             label = _detect_label(payload["app_name"], payload["summary"], payload["body"], safe_hints)
             GLib.idle_add(self._show_toast, label, payload["summary"] or label, payload["body"], int(expire_timeout))
             invocation.return_value(GLib.Variant("(u)", (nid,)))

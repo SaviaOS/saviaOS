@@ -9,7 +9,6 @@ services:
     mem_limit: 12g
     ports:
       - "7777:7777"
-      - "7789:7789/udp"
     environment:
       - SAVIAOS_NODE_ONLY=1
       - SAVIAOS_TLS=1

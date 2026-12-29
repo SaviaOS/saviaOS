@@ -179,7 +179,10 @@ export MOZ_ENABLE_WAYLAND=1
 if [ ! -e /dev/dri/renderD128 ]; then
   export WLR_NO_HARDWARE_CURSORS=1
 fi
-exec labwc >/tmp/labwc.log 2>&1
+SAVIA_LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/saviaos"
+mkdir -p "$SAVIA_LOG_DIR"
+chmod 700 "$SAVIA_LOG_DIR"
+exec labwc >"${SAVIA_LOG_DIR}/labwc.log" 2>&1
 EOF
 chmod 0755 /usr/local/bin/savia-session
 

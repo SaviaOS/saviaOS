@@ -115,7 +115,13 @@ fn dispatch_prompt(prompt: &str, dry_run: bool) -> ExitCode {
     let local_model = env::var("SAVIAOS_LOCAL_MODEL").unwrap_or_else(|_| "qwen2.5:7b".into());
     let (raw_bin, raw_args) = decision.engine.build_command(&decision.prompt, &local_model);
     let enable_sandbox = env::var("SAVIAOS_SANDBOX").as_deref() == Ok("1");
-    let (bin, cmd_args) = wrap_for_linux_sandbox(&raw_bin, &raw_args, enable_sandbox);
+    let (bin, cmd_args) = match wrap_for_linux_sandbox(&raw_bin, &raw_args, enable_sandbox) {
+        Ok(wrapped) => wrapped,
+        Err(e) => {
+            eprintln!("[BLOQUEADO] {e}");
+            return ExitCode::from(3);
+        }
+    };
 
     println!(
         "[saviaos] motor: {} ({})",

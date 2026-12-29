@@ -119,7 +119,15 @@ def collect_apps() -> list:
                 cmd_raw = e.get("Exec", "").strip()
                 if not name or not cmd_raw or name.lower() in seen or name.lower() in skip:
                     continue
-                parts = [p for p in shlex.split(cmd_raw) if not p.startswith("%")]
+                import re as _re
+                _fc_re = _re.compile(r"(?<!%)%[fFuUdDnNickvm]")
+                parts = []
+                for p in shlex.split(cmd_raw):
+                    if _fc_re.fullmatch(p):
+                        continue
+                    cleaned = _fc_re.sub("", p).replace("%%", "%")
+                    if cleaned and not cleaned.endswith("="):
+                        parts.append(cleaned)
                 if not parts:
                     continue
                 seen.add(name.lower())

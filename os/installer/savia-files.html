@@ -782,6 +782,7 @@
 
     async function deletePermanent(path) {
       closeCtx();
+      if (!confirm('Excluir permanentemente este item da Lixeira? Essa ação não pode ser desfeita.')) return;
       const res = await fetch('/api/files/delete_permanent', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ path }) });
       const d = await res.json();
       toast(d.ok ? 'Excluído permanentemente' : (d.error || 'Erro'));
@@ -790,6 +791,7 @@
     }
 
     async function emptyTrash() {
+      if (!confirm('Esvaziar toda a Lixeira permanentemente? Essa ação não pode ser desfeita.')) return;
       const res = await fetch('/api/files/empty_trash', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
       const d = await res.json();
       toast(d.ok ? 'Lixeira esvaziada' : 'Erro');

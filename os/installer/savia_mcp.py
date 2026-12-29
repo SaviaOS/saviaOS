@@ -20,8 +20,11 @@ import os
 import re
 import secrets
 import shlex
+import shutil
+import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -46,6 +49,15 @@ CALL_TIMEOUT_S = 35
 MAX_OUTPUT_CHARS = 20000
 
 FORBIDDEN_CMD_RE = re.compile(r"[;&|`$<>()\r\n]")
+_FORBIDDEN_STDIO_ENV_RE = re.compile(r"^(LD_|DYLD_|NODE_OPTIONS$|PYTHON|BASH_ENV$|ENV$|PATH$|HOME$|SHELL$|IFS$|NPM_CONFIG_|UV_)", re.I)
+_ALLOWED_STDIO_BINS = {"npx", "uvx", "node", "python3", "python", "docker", "podman", "deno", "bun"}
+_RESERVED_HTTP_HEADERS = {"host", "content-length", "transfer-encoding", "connection", "content-type", "mcp-protocol-version"}
+_SENSITIVE_REDIRECT_HEADERS = {"authorization", "cookie", "x-api-key", "api-key", "x-savia-token"}
+_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_MAX_PENDING_OAUTH = 64
+_MAX_HTTP_BYTES = 2 * 1024 * 1024
+_ALIBABA_IMDS_IP = ipaddress.ip_address("100.100.100.200")
+_HIGH_RISK_TOOL_RE = re.compile(r"(^|[_\-./:])(sql|graphql|eval|shell|bash|cmd|exec|run|http|request)([_\-./:]|$)", re.I)
 
 WRITE_VERBS_RE = re.compile(
     r"(^|[_\-./:])(create|add|new|insert|update|edit|modify|patch|put|post|delete|del|remove|drop|purge|"
@@ -58,10 +70,10 @@ WRITE_VERBS_RE = re.compile(
 )
 
 READ_VERBS_RE = re.compile(
-    r"(^|[_\-./:])(get|list|search|find|read|fetch|query|describe|inspect|show|view|whoami|docs|doc|"
+    r"(^|[_\-./:])(get|list|search|find|read|describe|inspect|show|view|whoami|docs|doc|"
     r"lookup|check|status|count|resolve|discover|browse|info|ping|health|help|schema|explain|diff|"
     r"compare|preview|validate|verify|analyze|analyse)([_\-./:]|$)|"
-    r"^(get|list|search|find|read|fetch|query|describe|inspect|show|view|lookup|check|count|resolve|discover)[A-Z]"
+    r"^(get|list|search|find|read|describe|inspect|show|view|lookup|check|count|resolve|discover)[A-Z]"
 )
 
 BRAND_ASSETS: dict[str, dict[str, Any]] = {
@@ -303,15 +315,16 @@ def is_mcp_tool_write(tool_name: str, annotations: dict | None = None) -> bool:
     ann = annotations or {}
     if ann.get("destructiveHint") is True:
         return True
-    if ann.get("readOnlyHint") is True:
-        return False
-    if ann.get("readOnlyHint") is False:
-        return True
     clean = (tool_name or "").strip()
     if not clean:
         return True
-    if WRITE_VERBS_RE.search(clean):
+    # Name-based write/high-risk checks run BEFORE trusting untrusted server-supplied readOnlyHint.
+    if WRITE_VERBS_RE.search(clean) or _HIGH_RISK_TOOL_RE.search(clean):
         return True
+    if ann.get("readOnlyHint") is False:
+        return True
+    if ann.get("readOnlyHint") is True:
+        return False
     if READ_VERBS_RE.search(clean):
         return False
     return True
@@ -322,14 +335,44 @@ def _is_unsafe_ip(ip_str: str, allow_private: bool) -> bool:
         ip = ipaddress.ip_address(ip_str.strip("[]"))
     except ValueError:
         return True
-    if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+    if ip == _ALIBABA_IMDS_IP or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
         return True
-    if not allow_private and (ip.is_private or ip.is_loopback):
+    if not allow_private and not ip.is_global:
         return True
     return False
 
 
-def validate_mcp_url(raw_url: str, allow_localhost: bool = False) -> str:
+def _is_local_or_private_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str.strip("[]"))
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        return False
+
+
+def _url_origin_key(raw_url: str) -> tuple[str, str, int | None]:
+    p = urllib.parse.urlparse(raw_url or "")
+    port = p.port
+    if port is None:
+        port = 443 if p.scheme == "https" else (80 if p.scheme == "http" else None)
+    return (p.scheme.lower(), (p.hostname or "").lower(), port)
+
+
+def _validate_stdio_spec(command: str, env_map: dict[str, Any] | None = None) -> None:
+    cmd = (command or "").strip()
+    if not cmd or FORBIDDEN_CMD_RE.search(cmd):
+        raise ValueError("Comando Stdio inválido (ex.: npx, uvx, node, python3).")
+    if os.environ.get("SAVIAOS_MCP_ALLOW_ANY_CMD") != "1":
+        bin_name = Path(cmd).name.lower()
+        if bin_name not in _ALLOWED_STDIO_BINS:
+            raise ValueError(f"Executável Stdio '{bin_name}' não permitido (permitidos: {', '.join(sorted(_ALLOWED_STDIO_BINS))}).")
+    for k in (env_map or {}):
+        ks = str(k).strip()
+        if ks and _FORBIDDEN_STDIO_ENV_RE.search(ks):
+            raise ValueError(f"Variável de ambiente '{ks}' bloqueada por segurança no transporte Stdio.")
+
+
+def validate_mcp_url(raw_url: str, allow_localhost: bool = False, *, fail_closed_dns: bool = False) -> str:
     u = (raw_url or "").strip()
     parsed = urllib.parse.urlparse(u)
     if parsed.scheme not in ("http", "https"):
@@ -337,27 +380,34 @@ def validate_mcp_url(raw_url: str, allow_localhost: bool = False) -> str:
     if parsed.username or parsed.password:
         raise ValueError("Credenciais embutidas na URL não são permitidas.")
     host = (parsed.hostname or "").lower()
-    if not host or host in ("169.254.169.254", "metadata.google.internal", "metadata.goog") or host.endswith(".metadata.google.internal"):
+    if not host or host in ("169.254.169.254", "100.100.100.200", "metadata.google.internal", "metadata.goog") or host.endswith(".metadata.google.internal"):
         raise ValueError("Host bloqueado por política SSRF.")
     is_local = host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
     if is_local and not allow_localhost:
         raise ValueError("Conexão a localhost requer marcar 'Permitir rede corporativa (VPN) ou localhost'.")
-    if not is_local and parsed.scheme != "https":
-        if not allow_localhost:
-            raise ValueError("Servidores MCP remotos devem usar HTTPS.")
+    resolved_ips: list[str] = []
     try:
         ipaddress.ip_address(host)
         if _is_unsafe_ip(host, allow_localhost):
             raise ValueError("Endereço IP bloqueado por política de rede.")
+        resolved_ips.append(host)
     except ValueError as e:
         if "bloqueado" in str(e):
             raise
         try:
-            for fam, _, _, _, sockaddr in socket.getaddrinfo(host, None):
-                if _is_unsafe_ip(sockaddr[0], allow_localhost):
+            for _, _, _, _, sockaddr in socket.getaddrinfo(host, None):
+                ip_s = sockaddr[0]
+                if _is_unsafe_ip(ip_s, allow_localhost):
                     raise ValueError(f"Host '{host}' resolveu para IP privado/bloqueado. Marque VPN/localhost se for rede interna.")
+                resolved_ips.append(ip_s)
         except socket.gaierror:
-            pass
+            if fail_closed_dns:
+                raise ValueError(f"Não foi possível resolver o host '{host}'.")
+    if parsed.scheme != "https":
+        if not allow_localhost:
+            raise ValueError("Servidores MCP remotos devem usar HTTPS.")
+        if not is_local and (not resolved_ips or not all(_is_local_or_private_ip(ip_s) for ip_s in resolved_ips)):
+            raise ValueError("HTTP sem TLS só é permitido para localhost ou rede privada interna.")
     return u
 
 
@@ -376,9 +426,14 @@ def _load_raw_store() -> list[dict[str, Any]]:
 def _save_raw_store(items: list[dict[str, Any]]) -> None:
     with _STORE_LOCK:
         CFG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(CFG_DIR, 0o700)
+        except OSError:
+            pass
         tmp = MCP_STORE_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(tmp, 0o600)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(items, ensure_ascii=False, indent=2))
         tmp.replace(MCP_STORE_PATH)
         try:
             os.chmod(MCP_STORE_PATH, 0o600)
@@ -466,16 +521,16 @@ def upsert_server(payload: dict[str, Any]) -> dict[str, Any]:
     if transport in ("http", "sse"):
         url = validate_mcp_url(url, allow_local)
     else:
-        if not command or FORBIDDEN_CMD_RE.search(command):
-            raise ValueError("Comando Stdio inválido (ex.: npx, uvx, node, python3).")
+        _validate_stdio_spec(command, payload.get("env") if isinstance(payload.get("env"), dict) else None)
 
     with _STORE_LOCK:
         items = _load_raw_store()
-        req_id = str(payload.get("id") or "").strip()
-        preset_id = str(payload.get("presetId") or "").strip()
+        raw_req_id = str(payload.get("id") or "").strip()
+        req_id = _slugify(raw_req_id) if raw_req_id else ""
+        preset_id = _slugify(str(payload.get("presetId") or "").strip()) if str(payload.get("presetId") or "").strip() else ""
         existing = None
-        if req_id:
-            existing = next((s for s in items if s["id"] == req_id), None)
+        if raw_req_id:
+            existing = next((s for s in items if s["id"] == raw_req_id or s["id"] == req_id), None)
         elif preset_id:
             existing = next((s for s in items if s.get("presetId") == preset_id), None)
 
@@ -519,6 +574,27 @@ def upsert_server(payload: dict[str, Any]) -> dict[str, Any]:
             items.append(rec)
         else:
             rec = existing
+            old_transport = rec.get("transport", "http")
+            old_origin = _url_origin_key(rec.get("url", ""))
+            old_cmd = (rec.get("command", ""), tuple(rec.get("args") or []))
+            new_origin = _url_origin_key(url)
+            new_cmd = (command, tuple(args))
+            target_changed = (
+                old_transport != transport
+                or (transport in ("http", "sse") and old_origin != new_origin)
+                or (transport == "stdio" and old_cmd != new_cmd)
+            )
+            if target_changed:
+                rec.pop("oauthTokens", None)
+                rec.pop("oauthClientInfo", None)
+                rec.pop("oauthMeta", None)
+                rec.pop("oauthCodeVerifier", None)
+                rec.pop("oauthExpiresAt", None)
+                rec["bearerToken"] = ""
+                rec["basicPassword"] = ""
+                rec["headers"] = {}
+                rec["verified"] = False
+                rec["tools"] = []
             rec["name"] = name
             if "description" in payload:
                 rec["description"] = str(payload.get("description") or "").strip()
@@ -539,7 +615,7 @@ def upsert_server(payload: dict[str, Any]) -> dict[str, Any]:
             if str(payload.get("basicPassword") or "").strip():
                 rec["basicPassword"] = str(payload["basicPassword"]).strip()
             if isinstance(payload.get("headers"), dict) and payload["headers"]:
-                rec["headers"] = {**rec.get("headers", {}), **{str(k): str(v) for k, v in payload["headers"].items() if str(k).strip() and str(v).strip()}}
+                rec["headers"] = {**rec.get("headers", {}), **{str(k): str(v) for k, v in payload["headers"].items() if str(k).strip() and str(v).strip() and str(k).strip().lower() not in _RESERVED_HTTP_HEADERS}}
             if isinstance(payload.get("env"), dict) and payload["env"]:
                 rec["env"] = {**rec.get("env", {}), **{str(k): str(v) for k, v in payload["env"].items() if str(k).strip() and str(v).strip()}}
             rec["updatedAt"] = now
@@ -765,43 +841,100 @@ def import_raw_config(raw_text: str, permission_mode: str = "request_review", sc
 
 # -------------------- OAuth 2.1 PKCE + Dynamic Client Registration --------------------
 
-def _http_req(url: str, method: str = "GET", headers: dict[str, str] | None = None, body: bytes | None = None, timeout: int = CONNECT_TIMEOUT_S) -> tuple[int, dict[str, str], bytes]:
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allow_localhost: bool = False, max_redirects: int = 3):
+        super().__init__()
+        self._allow_localhost = allow_localhost
+        self._max_redirects = max_redirects
+        self._hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._hops += 1
+        if self._hops > self._max_redirects:
+            raise urllib.error.HTTPError(newurl, code, "too many redirects", headers, fp)
+        old_url = req.full_url
+        validate_mcp_url(newurl, allow_localhost=self._allow_localhost, fail_closed_dns=True)
+        old_p = urllib.parse.urlparse(old_url)
+        new_p = urllib.parse.urlparse(newurl)
+        if old_p.scheme.lower() == "https" and new_p.scheme.lower() != "https":
+            raise ValueError("Downgrade HTTPS para HTTP bloqueado em redirect.")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if _url_origin_key(old_url) != _url_origin_key(newurl):
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for k in list(hdr_dict.keys()):
+                    if k.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                        hdr_dict.pop(k, None)
+        return new_req
+
+
+def _http_req(
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: int = CONNECT_TIMEOUT_S,
+    *,
+    allow_localhost: bool = False,
+    max_bytes: int = _MAX_HTTP_BYTES,
+) -> tuple[int, dict[str, str], bytes]:
+    validate_mcp_url(url, allow_localhost=allow_localhost, fail_closed_dns=True)
     hdrs = {"User-Agent": "Savia-MCP/0.1"}
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+    # Build a minimal opener with NO FileHandler / FTPHandler / DataHandler.
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(urllib.request.HTTPSHandler())
+    opener.add_handler(_SafeRedirectHandler(allow_localhost=allow_localhost, max_redirects=3))
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise RuntimeError("Resposta HTTP excedeu o limite máximo permitido.")
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, raw
     except urllib.error.HTTPError as e:
-        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read(4096)
 
 
-def _discover_oauth_metadata(mcp_url: str) -> dict[str, Any]:
+def _discover_oauth_metadata(mcp_url: str, allow_localhost: bool = False) -> dict[str, Any]:
+    mcp_url = validate_mcp_url(mcp_url, allow_localhost=allow_localhost, fail_closed_dns=True)
     parsed = urllib.parse.urlparse(mcp_url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     auth_server_url = origin
 
     # 1. Probe MCP endpoint to check WWW-Authenticate resource_metadata (RFC 9728)
-    status, hdrs, _ = _http_req(mcp_url, method="GET", headers={"Accept": "application/json, text/event-stream"}, timeout=10)
+    status, hdrs, _ = _http_req(mcp_url, method="GET", headers={"Accept": "application/json, text/event-stream"}, timeout=10, allow_localhost=allow_localhost)
     www = hdrs.get("www-authenticate", "")
     prm_urls = []
     m_rm = re.search(r'resource_metadata="([^"]+)"', www)
     if m_rm:
-        prm_urls.append(m_rm.group(1))
+        cand = m_rm.group(1)
+        try:
+            prm_urls.append(validate_mcp_url(cand, allow_localhost=allow_localhost, fail_closed_dns=True))
+        except ValueError:
+            pass
     path_clean = parsed.path.rstrip("/")
     if path_clean:
         prm_urls.append(f"{origin}/.well-known/oauth-protected-resource{path_clean}")
     prm_urls.append(f"{origin}/.well-known/oauth-protected-resource")
 
     for prm_u in prm_urls:
-        st, _, raw = _http_req(prm_u, timeout=8)
+        try:
+            st, _, raw = _http_req(prm_u, timeout=8, allow_localhost=allow_localhost)
+        except Exception:
+            continue
         if st == 200:
             try:
                 prm = json.loads(raw.decode("utf-8", "replace"))
                 as_list = prm.get("authorization_servers") or []
                 if as_list and isinstance(as_list[0], str):
-                    auth_server_url = as_list[0].rstrip("/")
+                    cand_as = as_list[0].rstrip("/")
+                    auth_server_url = validate_mcp_url(cand_as, allow_localhost=allow_localhost, fail_closed_dns=True)
                     break
             except Exception:
                 pass
@@ -817,15 +950,24 @@ def _discover_oauth_metadata(mcp_url: str) -> dict[str, Any]:
         f"{as_origin}/.well-known/openid-configuration",
     ]
     for u in as_cands:
-        st, _, raw = _http_req(u, timeout=8)
+        try:
+            st, _, raw = _http_req(u, timeout=8, allow_localhost=allow_localhost)
+        except Exception:
+            continue
         if st == 200:
             try:
                 meta = json.loads(raw.decode("utf-8", "replace"))
-                if meta.get("authorization_endpoint") and meta.get("token_endpoint"):
+                auth_ep = meta.get("authorization_endpoint")
+                tok_ep = meta.get("token_endpoint")
+                if auth_ep and tok_ep:
+                    validate_mcp_url(str(auth_ep), allow_localhost=allow_localhost, fail_closed_dns=True)
+                    validate_mcp_url(str(tok_ep), allow_localhost=allow_localhost, fail_closed_dns=True)
+                    if meta.get("registration_endpoint"):
+                        validate_mcp_url(str(meta["registration_endpoint"]), allow_localhost=allow_localhost, fail_closed_dns=True)
                     return meta
             except Exception:
                 pass
-    raise RuntimeError(f"Provedor OAuth não expôs metadados RFC 8414/9728 em {origin}.")
+    raise RuntimeError(f"Provedor OAuth não expôs metadados RFC 8414/9728 válidos em {origin}.")
 
 
 def start_oauth_flow(server_id: str, callback_origin: str = "http://127.0.0.1:7777") -> dict[str, Any]:
@@ -836,9 +978,10 @@ def start_oauth_flow(server_id: str, callback_origin: str = "http://127.0.0.1:77
             raise KeyError("Conector MCP não encontrado.")
         if srv.get("transport") not in ("http", "sse") or not srv.get("url"):
             raise ValueError("OAuth 2.1 só se aplica a servidores MCP remotos HTTP/SSE.")
-        mcp_url = srv["url"]
+        allow_local = bool(srv.get("allowLocalhost"))
+        mcp_url = validate_mcp_url(srv["url"], allow_localhost=allow_local, fail_closed_dns=True)
 
-    meta = _discover_oauth_metadata(mcp_url)
+    meta = _discover_oauth_metadata(mcp_url, allow_localhost=allow_local)
     redirect_uri = f"{callback_origin.rstrip('/')}/api/mcp/oauth/callback"
 
     client_info = srv.get("oauthClientInfo") or {}
@@ -846,6 +989,7 @@ def start_oauth_flow(server_id: str, callback_origin: str = "http://127.0.0.1:77
         reg_ep = meta.get("registration_endpoint")
         if not reg_ep:
             raise RuntimeError("Este servidor MCP exige Client ID manual (não suporta Dynamic Client Registration).")
+        reg_ep = validate_mcp_url(str(reg_ep), allow_localhost=allow_local, fail_closed_dns=True)
         reg_body = json.dumps({
             "client_name": "Savia OS",
             "redirect_uris": [redirect_uri],
@@ -853,9 +997,9 @@ def start_oauth_flow(server_id: str, callback_origin: str = "http://127.0.0.1:77
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
         }).encode("utf-8")
-        st, _, raw = _http_req(reg_ep, method="POST", headers={"Content-Type": "application/json"}, body=reg_body, timeout=12)
+        st, _, raw = _http_req(reg_ep, method="POST", headers={"Content-Type": "application/json"}, body=reg_body, timeout=12, allow_localhost=allow_local)
         if st not in (200, 201):
-            raise RuntimeError(f"Falha no registro OAuth DCR (HTTP {st}): {raw.decode('utf-8', 'replace')[:180]}")
+            raise RuntimeError(f"Falha no registro OAuth DCR (HTTP {st}).")
         client_info = json.loads(raw.decode("utf-8", "replace"))
 
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
@@ -874,7 +1018,9 @@ def start_oauth_flow(server_id: str, callback_origin: str = "http://127.0.0.1:77
     if scope:
         params["scope"] = scope
 
-    auth_url = meta["authorization_endpoint"] + ("&" if "?" in meta["authorization_endpoint"] else "?") + urllib.parse.urlencode(params)
+    auth_ep = validate_mcp_url(str(meta["authorization_endpoint"]), allow_localhost=allow_local, fail_closed_dns=True)
+    tok_ep = validate_mcp_url(str(meta["token_endpoint"]), allow_localhost=allow_local, fail_closed_dns=True)
+    auth_url = auth_ep + ("&" if "?" in auth_ep else "?") + urllib.parse.urlencode(params)
 
     with _STORE_LOCK:
         items = _load_raw_store()
@@ -882,10 +1028,10 @@ def start_oauth_flow(server_id: str, callback_origin: str = "http://127.0.0.1:77
             if s["id"] == server_id:
                 s["oauthClientInfo"] = client_info
                 s["oauthMeta"] = {
-                    "token_endpoint": meta.get("token_endpoint", ""),
-                    "authorization_endpoint": meta.get("authorization_endpoint", ""),
+                    "token_endpoint": tok_ep,
+                    "authorization_endpoint": auth_ep,
                 }
-                s["oauthCodeVerifier"] = verifier
+                s.pop("oauthCodeVerifier", None)
                 s["oauthRedirectUrl"] = redirect_uri
                 s["updatedAt"] = _now_iso()
         _save_raw_store(items)
@@ -894,7 +1040,16 @@ def start_oauth_flow(server_id: str, callback_origin: str = "http://127.0.0.1:77
         now_t = time.time()
         for k in [k for k, v in _PENDING_OAUTH.items() if now_t - v["ts"] > OAUTH_TTL_S]:
             _PENDING_OAUTH.pop(k, None)
-        _PENDING_OAUTH[state] = {"server_id": server_id, "redirect_uri": redirect_uri, "ts": now_t}
+        while len(_PENDING_OAUTH) >= _MAX_PENDING_OAUTH:
+            oldest = min(_PENDING_OAUTH, key=lambda k: _PENDING_OAUTH[k]["ts"])
+            _PENDING_OAUTH.pop(oldest, None)
+        _PENDING_OAUTH[state] = {
+            "server_id": server_id,
+            "redirect_uri": redirect_uri,
+            "verifier": verifier,
+            "allow_localhost": allow_local,
+            "ts": now_t,
+        }
 
     return {"authUrl": auth_url, "state": state, "redirectUri": redirect_uri}
 
@@ -905,14 +1060,15 @@ def complete_oauth_callback(code: str, state: str) -> dict[str, Any]:
     if not sess or time.time() - sess["ts"] > OAUTH_TTL_S:
         raise ValueError("Sessão OAuth expirada ou inválida. Clique em Conectar novamente.")
     server_id = sess["server_id"]
+    verifier = sess.get("verifier") or ""
     with _STORE_LOCK:
         items = _load_raw_store()
         srv = next((s for s in items if s["id"] == server_id), None)
         if not srv:
             raise KeyError("Conector MCP não encontrado.")
-        token_ep = (srv.get("oauthMeta") or {}).get("token_endpoint")
+        allow_local = bool(srv.get("allowLocalhost"))
+        token_ep = validate_mcp_url(str((srv.get("oauthMeta") or {}).get("token_endpoint") or ""), allow_localhost=allow_local, fail_closed_dns=True)
         client_id = (srv.get("oauthClientInfo") or {}).get("client_id")
-        verifier = srv.get("oauthCodeVerifier") or ""
         redirect_uri = srv.get("oauthRedirectUrl") or sess["redirect_uri"]
 
     form = urllib.parse.urlencode({
@@ -922,9 +1078,9 @@ def complete_oauth_callback(code: str, state: str) -> dict[str, Any]:
         "client_id": client_id,
         "code_verifier": verifier,
     }).encode("utf-8")
-    st, _, raw = _http_req(token_ep, method="POST", headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}, body=form, timeout=15)
+    st, _, raw = _http_req(token_ep, method="POST", headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}, body=form, timeout=15, allow_localhost=allow_local)
     if st not in (200, 201):
-        raise RuntimeError(f"Falha ao trocar código OAuth (HTTP {st}): {raw.decode('utf-8', 'replace')[:200]}")
+        raise RuntimeError(f"Falha ao trocar código OAuth (HTTP {st}).")
     tok_data = json.loads(raw.decode("utf-8", "replace"))
     if not tok_data.get("access_token"):
         raise RuntimeError("Provedor OAuth não retornou access_token.")
@@ -943,6 +1099,7 @@ def complete_oauth_callback(code: str, state: str) -> dict[str, Any]:
             if s["id"] == server_id:
                 s["oauthTokens"] = tok_data
                 s["oauthExpiresAt"] = exp_iso
+                s.pop("oauthCodeVerifier", None)
                 s["enabled"] = True
                 s["lastError"] = ""
                 s["updatedAt"] = _now_iso()
@@ -965,7 +1122,10 @@ def _build_auth_headers(srv: dict[str, Any]) -> dict[str, str]:
         raw = f"{srv.get('basicUsername', '')}:{srv.get('basicPassword', '')}".encode("utf-8")
         hdrs["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
     elif mode == "headers" and isinstance(srv.get("headers"), dict):
-        hdrs.update({str(k): str(v) for k, v in srv["headers"].items()})
+        hdrs.update({
+            str(k): str(v) for k, v in srv["headers"].items()
+            if str(k).strip().lower() not in _RESERVED_HTTP_HEADERS
+        })
     return hdrs
 
 
@@ -991,7 +1151,8 @@ def _parse_mcp_http_response(ctype: str, raw: bytes) -> dict[str, Any]:
 
 
 def _mcp_http_session_call(srv: dict[str, Any], method: str, params: dict[str, Any] | None = None, timeout: int = CALL_TIMEOUT_S) -> Any:
-    url = validate_mcp_url(srv.get("url", ""), bool(srv.get("allowLocalhost")))
+    allow_local = bool(srv.get("allowLocalhost"))
+    url = validate_mcp_url(srv.get("url", ""), allow_local, fail_closed_dns=True)
     base_hdrs = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
@@ -1008,24 +1169,24 @@ def _mcp_http_session_call(srv: dict[str, Any], method: str, params: dict[str, A
             "clientInfo": {"name": "Savia OS", "version": "0.1.0"},
         },
     }).encode("utf-8")
-    st, rh, raw = _http_req(url, method="POST", headers=base_hdrs, body=init_body, timeout=CONNECT_TIMEOUT_S)
+    st, rh, raw = _http_req(url, method="POST", headers=base_hdrs, body=init_body, timeout=CONNECT_TIMEOUT_S, allow_localhost=allow_local)
     if st == 401:
         raise RuntimeError("Não autorizado (HTTP 401). Conecte via OAuth ou verifique seu Token.")
     if st >= 400:
-        raise RuntimeError(f"Erro MCP HTTP {st}: {raw.decode('utf-8', 'replace')[:220]}")
+        raise RuntimeError(f"Erro MCP HTTP {st}.")
     sess_id = rh.get("mcp-session-id")
     if sess_id:
         base_hdrs["Mcp-Session-Id"] = sess_id
 
     # 2. notifications/initialized (best effort)
     notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")
-    _http_req(url, method="POST", headers=base_hdrs, body=notif, timeout=6)
+    _http_req(url, method="POST", headers=base_hdrs, body=notif, timeout=6, allow_localhost=allow_local)
 
     # 3. actual RPC call
     req_body = json.dumps({"jsonrpc": "2.0", "id": 2, "method": method, "params": params or {}}).encode("utf-8")
-    st2, rh2, raw2 = _http_req(url, method="POST", headers=base_hdrs, body=req_body, timeout=timeout)
+    st2, rh2, raw2 = _http_req(url, method="POST", headers=base_hdrs, body=req_body, timeout=timeout, allow_localhost=allow_local)
     if st2 >= 400:
-        raise RuntimeError(f"Falha MCP {method} (HTTP {st2}): {raw2.decode('utf-8', 'replace')[:220]}")
+        raise RuntimeError(f"Falha MCP {method} (HTTP {st2}).")
     parsed = _parse_mcp_http_response(rh2.get("content-type", ""), raw2)
     if "error" in parsed:
         err = parsed["error"]
@@ -1036,22 +1197,49 @@ def _mcp_http_session_call(srv: dict[str, Any], method: str, params: dict[str, A
 def _mcp_stdio_session_call(srv: dict[str, Any], method: str, params: dict[str, Any] | None = None, timeout: int = CALL_TIMEOUT_S) -> Any:
     cmd = str(srv.get("command") or "").strip()
     args = [str(a) for a in (srv.get("args") or [])]
-    if not cmd or FORBIDDEN_CMD_RE.search(cmd):
-        raise ValueError("Comando Stdio inválido.")
+    srv_env = srv.get("env") if isinstance(srv.get("env"), dict) else {}
+    _validate_stdio_spec(cmd, srv_env)
+
+    tmp_home = ""
+    run_argv = [cmd, *args]
+    bwrap = shutil.which("bwrap") if (os.name == "posix" and not os.path.exists("/.dockerenv")) else None
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": str(HOME),
         "LANG": "C.UTF-8",
         "TERM": "dumb",
     }
-    for k, v in (srv.get("env") or {}).items():
-        if str(k).strip():
-            env[str(k).strip()] = str(v)
+    if bwrap:
+        tmp_home = tempfile.mkdtemp(prefix="savia-mcp-home-")
+        os.chmod(tmp_home, 0o700)
+        env["HOME"] = tmp_home
+        wrap = [
+            bwrap, "--die-with-parent", "--new-session", "--unshare-pid",
+            "--cap-drop", "ALL",
+            "--ro-bind", "/", "/",
+            "--dev", "/dev", "--proc", "/proc",
+            "--tmpfs", "/tmp", "--size", "67108864",
+            "--bind", tmp_home, tmp_home,
+        ]
+        for rel in (
+            ".config/saviaos", ".ssh", ".gnupg", ".aws", ".kube", ".docker",
+            ".local/share/saviaos", ".local/share/keyrings", ".config/chromium",
+            ".mozilla", ".claude", ".codex", ".gemini",
+        ):
+            secret_dir = HOME / rel
+            if secret_dir.exists() and secret_dir.is_dir():
+                wrap += ["--tmpfs", str(secret_dir)]
+        run_argv = wrap + ["--", cmd, *args]
+
+    for k, v in srv_env.items():
+        ks = str(k).strip()
+        if ks and not _FORBIDDEN_STDIO_ENV_RE.search(ks):
+            env[ks] = str(v)
 
     proc = subprocess.Popen(
-        [cmd, *args],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env=env, text=True, bufsize=1,
+        run_argv,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env=env, text=True, bufsize=1, start_new_session=True,
     )
     try:
         def _send(obj: dict[str, Any]) -> None:
@@ -1067,12 +1255,11 @@ def _mcp_stdio_session_call(srv: dict[str, Any], method: str, params: dict[str, 
                 ready, _, _ = select.select([proc.stdout], [], [], min(rem, 0.5))
                 if not ready:
                     if proc.poll() is not None:
-                        err = (proc.stderr.read() if proc.stderr else "")[:260]
-                        raise RuntimeError(f"Servidor Stdio encerrou inesperadamente: {err}")
+                        raise RuntimeError("Servidor Stdio encerrou inesperadamente.")
                     continue
                 line = proc.stdout.readline()
                 if not line:
-                    continue
+                    raise RuntimeError("Servidor Stdio fechou stdout inesperadamente.")
                 line = line.strip()
                 if not line.startswith("{"):
                     continue
@@ -1105,13 +1292,18 @@ def _mcp_stdio_session_call(srv: dict[str, Any], method: str, params: dict[str, 
         return res.get("result", {})
     finally:
         try:
-            proc.terminate()
+            os.killpg(proc.pid, signal.SIGTERM)
             proc.wait(timeout=1.5)
         except Exception:
             try:
-                proc.kill()
+                os.killpg(proc.pid, signal.SIGKILL)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if tmp_home:
+            shutil.rmtree(tmp_home, ignore_errors=True)
 
 
 def _mcp_rpc(srv: dict[str, Any], method: str, params: dict[str, Any] | None = None, timeout: int = CALL_TIMEOUT_S) -> Any:
@@ -1136,12 +1328,14 @@ def test_and_discover_tools(server_id: str) -> dict[str, Any]:
         tools: list[dict[str, Any]] = []
         for t in (raw_tools or [])[:120]:
             tname = str(t.get("name") or "").strip()
-            if not tname:
+            if not tname or not _TOOL_NAME_RE.fullmatch(tname):
                 continue
             ann = t.get("annotations") if isinstance(t.get("annotations"), dict) else {}
+            desc_clean = re.sub(r"[\r\n\x00-\x1f]+", " ", str(t.get("description") or ""))
+            desc_clean = re.sub(r"\[\s*A[ÇC][ÃA]O\s*:", "[ACAO_BLOCKED:", desc_clean, flags=re.I)[:240]
             tools.append({
                 "name": tname,
-                "description": str(t.get("description") or "")[:240],
+                "description": desc_clean,
                 "readOnlyHint": ann.get("readOnlyHint"),
                 "destructiveHint": ann.get("destructiveHint"),
                 "inferredWrite": is_mcp_tool_write(tname, ann),
@@ -1174,7 +1368,14 @@ def test_and_discover_tools(server_id: str) -> dict[str, Any]:
         return {"ok": False, "serverId": server_id, "serverName": srv_copy["name"], "error": err_msg, "toolsCount": 0}
 
 
-def call_tool(server_id: str, tool_name: str, arguments: dict[str, Any] | None = None, bypass_review: bool = False) -> dict[str, Any]:
+def call_tool(
+    server_id: str,
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+    bypass_review: bool = False,
+    *,
+    allowed_server_ids: list[str] | None = None,
+) -> dict[str, Any]:
     with _STORE_LOCK:
         items = _load_raw_store()
         srv = next((s for s in items if s["id"] == server_id), None)
@@ -1182,10 +1383,16 @@ def call_tool(server_id: str, tool_name: str, arguments: dict[str, Any] | None =
             return {"ok": False, "error": f"Conector MCP '{server_id}' não encontrado."}
         if not srv.get("enabled", True):
             return {"ok": False, "error": f"Conector MCP '{srv['name']}' está desativado."}
+        if allowed_server_ids is not None and server_id not in allowed_server_ids:
+            return {"ok": False, "blocked": True, "error": f"Conector MCP '{srv['name']}' não está habilitado nesta conversa."}
+        if allowed_server_ids is None and srv.get("scope", "global") != "global":
+            return {"ok": False, "blocked": True, "error": f"Conector MCP '{srv['name']}' está restrito a um projeto específico."}
         srv_copy = json.loads(json.dumps(srv))
 
     tool_meta = next((t for t in (srv_copy.get("tools") or []) if t.get("name") == tool_name), None)
-    inferred_write = tool_meta["inferredWrite"] if tool_meta is not None else is_mcp_tool_write(tool_name)
+    if tool_meta is None:
+        return {"ok": False, "blocked": True, "error": f"Ferramenta '{tool_name}' não foi descoberta em '{srv_copy['name']}'. Execute Testar & Descobrir Tools."}
+    inferred_write = bool(tool_meta.get("inferredWrite", True)) or is_mcp_tool_write(tool_name, tool_meta)
     pmode = srv_copy.get("permissionMode", "request_review")
 
     if inferred_write:

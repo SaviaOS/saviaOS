@@ -26,9 +26,14 @@ def get_theme() -> str:
         return "dark"
 
 
-def make_wallpaper(path: Path, mode: str) -> None:
+def make_wallpaper(path: Path, mode: str) -> Path:
     if path.exists() and path.stat().st_size > 40000:
-        return
+        return path
+    user_dir = HOME / ".local/share/saviaos"
+    user_dir.mkdir(parents=True, exist_ok=True)
+    dst = user_dir / f"wallpaper-{mode}.png"
+    if dst.exists() and dst.stat().st_size > 40000:
+        return dst
     W, H = 1280, 800
     rows = bytearray()
     for y in range(H):
@@ -53,10 +58,19 @@ def make_wallpaper(path: Path, mode: str) -> None:
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
     raw = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b"")
-    tmp = Path(f"/tmp/savia-wall-{mode}.png")
-    tmp.write_bytes(raw)
-    subprocess.run(["sudo", "install", "-m", "0644", str(tmp), str(path)], check=False)
-    tmp.unlink(missing_ok=True)
+    import tempfile
+    fd, tmp_name = tempfile.mkstemp(prefix=f"wallpaper-{mode}-", suffix=".png", dir=str(user_dir))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, dst)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+    return dst
 
 
 THEMERC_DARK = """border.width: 1
@@ -250,8 +264,7 @@ def apply_theme(mode: str) -> str:
         )
 
     # 4. Wallpaper
-    wall = WALL_LIGHT if mode == "light" else WALL_DARK
-    make_wallpaper(wall, mode)
+    wall = make_wallpaper(WALL_LIGHT if mode == "light" else WALL_DARK, mode)
     env = os.environ.copy()
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     if not env.get("WAYLAND_DISPLAY"):
@@ -259,12 +272,18 @@ def apply_theme(mode: str) -> str:
             if not sock.name.endswith(".lock"):
                 env["WAYLAND_DISPLAY"] = sock.name
                 break
-    subprocess.run(["pkill", "-x", "swaybg"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-u", str(os.getuid()), "-x", "swaybg"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.Popen(["swaybg", "-i", str(wall), "-m", "fill"], env=env, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    # 5. Notifica barra superior, dock e janelas SaviaOS (SIGUSR2)
-    for pat in ("^python3 /usr/local/bin/savia-topbar", "^python3 /usr/local/bin/savia-dock", "^python3 /usr/local/bin/savia-hud"):
-        subprocess.run(["pkill", "-USR2", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # 5. Notifica barra superior, dock, notificações e janelas SaviaOS (SIGUSR2)
+    uid_s = str(os.getuid())
+    for pat in (
+        "^([^ ]*/)?python3(\\.[0-9]+)? /usr/local/bin/savia-topbar($| )",
+        "^([^ ]*/)?python3(\\.[0-9]+)? /usr/local/bin/savia-dock($| )",
+        "^([^ ]*/)?python3(\\.[0-9]+)? /usr/local/bin/savia-hud($| )",
+        "^([^ ]*/)?python3(\\.[0-9]+)? /usr/local/bin/savia-notifyd($| )",
+    ):
+        subprocess.run(["pkill", "-USR2", "-u", uid_s, "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return mode
 
 

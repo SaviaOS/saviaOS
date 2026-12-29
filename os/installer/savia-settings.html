@@ -257,6 +257,10 @@
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line x1="3.6" y1="9" x2="20.4" y2="9"/><line x1="3.6" y1="15" x2="20.4" y2="15"/></svg>
         Rede &amp; SSH
       </button>
+      <button id="s-privacy" onclick="tab('privacy')">
+        <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+        Privacidade &amp; Aprovações
+      </button>
       <button id="s-system" onclick="tab('system')">
         <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>
         Sistema
@@ -266,12 +270,13 @@
   </div>
 
   <script>
-    const VALID_TABS = ['ai', 'mcp', 'dock', 'containers', 'vpn', 'network', 'system'];
+    const VALID_TABS = ['ai', 'mcp', 'dock', 'containers', 'vpn', 'network', 'privacy', 'system'];
     const _initTab = (new URLSearchParams(location.search).get('tab') || '').toLowerCase();
     let cur = VALID_TABS.includes(_initTab) ? _initTab : 'ai';
     let info = null;
     let cat = null;
     let engInfo = null;
+    let approvalsList = [];
     let mcpData = { servers: [], presets: [], brands: {} };
     let mcpView = 'catalog';
     let mcpShelf = 'all';
@@ -301,8 +306,8 @@
       return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
     async function load() {
-      const [sRes, tRes, cRes, eRes, lRes, mRes, uRes] = await Promise.all([
-        fetch('/api/settings'), fetch('/api/theme'), fetch('/api/catalog'), fetch('/api/engines'), fetch('/api/locale'), fetch('/api/mcp/servers'), fetch('/api/system/update').catch(() => null),
+      const [sRes, tRes, cRes, eRes, lRes, mRes, uRes, aRes] = await Promise.all([
+        fetch('/api/settings'), fetch('/api/theme'), fetch('/api/catalog'), fetch('/api/engines'), fetch('/api/locale'), fetch('/api/mcp/servers'), fetch('/api/system/update').catch(() => null), fetch('/api/approvals').catch(() => null),
       ]);
       info = await sRes.json();
       const td = await tRes.json();
@@ -310,6 +315,7 @@
       engInfo = await eRes.json();
       osLoc = await lRes.json();
       if (uRes && uRes.ok) { try { updInfo = await uRes.json(); } catch (_) {} }
+      if (aRes && aRes.ok) { try { const ad = await aRes.json(); approvalsList = ad.approvals || []; } catch (_) {} }
       try {
         const md = await mRes.json();
         if (md && md.ok) mcpData = { servers: md.servers || [], presets: md.presets || [], brands: md.brands || {} };
@@ -1278,7 +1284,29 @@
       await load();
     }
     async function resetMeshPin(key) {
+      if (!confirm('Atenção (Anti-MITM): limpar o pin TLS permite aceitar um novo certificado para este nó. Confirme que você realmente reinstalou ou trocou o certificado deste dispositivo. Continuar?')) return;
       await fetch('/api/settings/mesh', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ reset_pin: key }) });
+      await load();
+    }
+    async function decideSettingsApproval(id, decision) {
+      await fetch('/api/approvals/decide', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ id, decision }) });
+      await load();
+    }
+    async function setPermPreset(preset) {
+      await fetch('/api/settings/permissions', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ preset }) });
+      await load();
+    }
+    async function togglePermFlag(key) {
+      const curVal = !!(info && info.permissions && info.permissions[key]);
+      const body = {};
+      body[key] = !curVal;
+      await fetch('/api/settings/permissions', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+      await load();
+    }
+    async function setToolPolicy(toolId, policy) {
+      const body = { tools: {} };
+      body.tools[toolId] = policy;
+      await fetch('/api/settings/permissions', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
       await load();
     }
     async function generateMeshToken() {
@@ -1599,6 +1627,89 @@
             <pre>${esc((info.firewall_info ? info.firewall_info + '\n\n' : '') + (info.ips || ''))}</pre>
           </div>
         `;
+      } else if (cur === 'privacy') {
+        const perms = info.permissions || {};
+        const tools = info.tools_catalog || [];
+        const ptools = perms.tools || {};
+        const pending = (approvalsList || []).filter(a => a.status === 'pending');
+        const logs = info.audit_log || [];
+        const pendingHtml = pending.length
+          ? pending.map(a => `
+            <div class="row div-row" style="align-items:flex-start;gap:12px;">
+              <div style="flex:1;min-width:0;">
+                <strong>${esc(a.title || a.kind || 'Ação pendente')}</strong>
+                <div class="muted">${esc(a.subtitle || a.kind || '')}</div>
+                ${a.body ? `<pre style="margin-top:6px;max-height:140px;overflow:auto;">${esc(String(a.body).slice(0, 800))}</pre>` : ''}
+              </div>
+              <div style="display:flex;gap:6px;flex-shrink:0;">
+                <button class="btn primary" data-id="${esc(a.id)}" onclick="decideSettingsApproval(this.dataset.id, 'approve')">Aprovar</button>
+                <button class="btn" data-id="${esc(a.id)}" onclick="decideSettingsApproval(this.dataset.id, 'reject')">Rejeitar</button>
+              </div>
+            </div>`).join('')
+          : '<div class="muted" style="padding:8px 0;">Nenhuma ação pendente de aprovação.</div>';
+        const toolsHtml = tools.map(t => {
+          const pol = ptools[t.id] || 'ask';
+          return `<div class="row div-row">
+            <div>
+              <strong>${esc(t.name || t.id)}</strong>
+              <div class="muted">${esc(t.desc || '')}</div>
+            </div>
+            <select data-tool="${esc(t.id)}" onchange="setToolPolicy(this.dataset.tool, this.value)" style="padding:6px 10px;border-radius:8px;border:1px solid var(--border-strong);background:var(--bg);color:var(--text);font-size:12.5px;font-family:inherit;">
+              <option value="allow" ${pol === 'allow' ? 'selected' : ''}>Permitir</option>
+              <option value="ask" ${pol === 'ask' ? 'selected' : ''}>Pedir aprovação</option>
+              <option value="deny" ${pol === 'deny' ? 'selected' : ''}>Bloquear</option>
+            </select>
+          </div>`;
+        }).join('');
+        const logHtml = logs.length
+          ? logs.slice(0, 20).map(l => `<div style="font-size:12px;padding:4px 0;border-bottom:1px solid var(--border);"><span class="muted">${esc(l.ts || '')}</span> · <strong>${esc(l.tool || '')}</strong> · ${esc(l.status || '')} — ${esc(l.action || '')}</div>`).join('')
+          : '<div class="muted">Sem eventos registrados.</div>';
+        c.innerHTML = `
+          <h1>Privacidade &amp; Aprovações</h1>
+          <div class="card">
+            <div class="row">
+              <div>
+                <strong>Aprovações Pendentes</strong>
+                <div class="muted">Ações em modo "Pedir aprovação" aguardam sua confirmação aqui ou direto no chat</div>
+              </div>
+              <span class="pill ${pending.length ? 'off' : 'on'}">${pending.length} pendente(s)</span>
+            </div>
+            ${pendingHtml}
+          </div>
+          <div class="card">
+            <div class="row">
+              <div>
+                <strong>Perfil de Privilégios</strong>
+                <div class="muted">Atual: ${esc(perms.profile || 'padrao')}</div>
+              </div>
+              <div style="display:flex;gap:6px;">
+                <button class="btn ${perms.profile === 'restrito' ? 'primary' : ''}" onclick="setPermPreset('restrito')">Restrito</button>
+                <button class="btn ${perms.profile === 'padrao' ? 'primary' : ''}" onclick="setPermPreset('padrao')">Padrão</button>
+                <button class="btn ${perms.profile === 'avancado' ? 'primary' : ''}" onclick="setPermPreset('avancado')">Avançado</button>
+              </div>
+            </div>
+            <div class="row div-row">
+              <div><strong>Ferramentas habilitadas (Master)</strong><div class="muted">Chave geral para todas as ferramentas e conectores</div></div>
+              <button class="btn ${perms.tools_master_enabled !== false ? 'primary' : ''}" onclick="togglePermFlag('tools_master_enabled')">${perms.tools_master_enabled !== false ? 'ON' : 'OFF'}</button>
+            </div>
+            <div class="row div-row">
+              <div><strong>Sandbox Bubblewrap (bwrap)</strong><div class="muted">Isolamento sem rede e sem acesso a segredos ${info.bwrap_available === false ? '(bwrap ausente — fail-closed)' : ''}</div></div>
+              <button class="btn ${perms.sandbox_bwrap !== false ? 'primary' : ''}" onclick="togglePermFlag('sandbox_bwrap')">${perms.sandbox_bwrap !== false ? 'ON' : 'OFF'}</button>
+            </div>
+            <div class="row div-row">
+              <div><strong>Trava destrutiva Rust</strong><div class="muted">Bloqueia comandos catastróficos antes da execução</div></div>
+              <button class="btn ${perms.block_destructive !== false ? 'primary' : ''}" onclick="togglePermFlag('block_destructive')">${perms.block_destructive !== false ? 'ON' : 'OFF'}</button>
+            </div>
+          </div>
+          <div class="card">
+            <strong>Permissões por Ferramenta</strong>
+            ${toolsHtml}
+          </div>
+          <div class="card">
+            <strong>Auditoria Recente</strong>
+            <div style="margin-top:8px;">${logHtml}</div>
+          </div>
+        `;
       } else {
         const sys = info.system || info;
         const archLabel = (sys.arch || 'aarch64') === 'aarch64' ? 'ARM64' : (sys.arch || 'ARM64').toUpperCase();
@@ -1622,7 +1733,7 @@
                   <div class="muted">${esc(sys.kernel || '')} · ${esc(sys.hostname || 'savia')} · ${sys.disk_free_gb || info.disk_free_gb || ''} GB livres</div>
                 </div>
               </div>
-              <span class="pill on">Sandbox</span>
+              <span class="pill ${(info.permissions && info.permissions.sandbox_bwrap !== false && info.bwrap_available !== false) ? 'on' : 'off'}">${(info.permissions && info.permissions.sandbox_bwrap !== false && info.bwrap_available !== false) ? 'Sandbox ativo' : 'Sandbox inativo'}</span>
             </div>
           </div>
           <div class="card">

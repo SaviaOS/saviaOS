@@ -373,6 +373,7 @@
     }
 
     async function deleteContactById(id) {
+      if (!confirm('Remover este contato e todo o histórico salvo?')) return;
       await fetch('/api/inbox/contacts/delete', {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({ id }),
@@ -460,7 +461,7 @@
               <div class="act-group">
                 <select onchange="quickSetPolicyByIdx(${idx}, this.value)" style="padding:4px 8px;font-size:11.5px;">
                   <option value="semi" ${curPolicy === 'semi' ? 'selected' : ''}>Semi-automático</option>
-                  <option value="auto" ${curPolicy === 'auto' ? 'selected' : ''}>Automático</option>
+                  <option value="auto" ${curPolicy === 'auto' ? 'selected' : ''}>Rascunho automático (requer aprovação)</option>
                   <option value="ignore" ${curPolicy === 'ignore' ? 'selected' : ''}>Ignorar</option>
                 </select>
                 <span class="muted">${esc(timeStr)}</span>
@@ -524,7 +525,7 @@
               <div class="field"><label>Modo de Resposta</label>
                 <select id="ct-policy">
                   <option value="semi" ${ct.policy === 'semi' ? 'selected' : ''}>Semi-automático (Aprovar)</option>
-                  <option value="auto" ${ct.policy === 'auto' ? 'selected' : ''}>Automático</option>
+                  <option value="auto" ${ct.policy === 'auto' ? 'selected' : ''}>Rascunho automático (requer aprovação)</option>
                   <option value="ignore" ${ct.policy === 'ignore' ? 'selected' : ''}>Ignorar</option>
                 </select>
               </div>

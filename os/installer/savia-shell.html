@@ -829,12 +829,17 @@
         return esc(line);
       }
       if (lang === 'json') {
-        return line.replace(/("(?:\\.|[^"\\])*")(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\],:]/g, (m, str, col) => {
-          if (str) return col ? span('attr', str) + span('punct', col) : span('string', str);
-          if (/^(true|false|null)$/.test(m)) return span('keyword', m);
-          if (/^-?\d/.test(m)) return span('number', m);
-          return span('punct', m);
-        });
+        const re = /("(?:\\.|[^"\\])*")(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\],:]/g;
+        let out = '', last = 0, m;
+        while ((m = re.exec(line)) !== null) {
+          if (m.index > last) out += esc(line.slice(last, m.index));
+          if (m[1]) out += m[2] ? span('attr', m[1]) + span('punct', m[2]) : span('string', m[1]);
+          else if (/^(true|false|null)$/.test(m[0])) out += span('keyword', m[0]);
+          else if (/^-?\d/.test(m[0])) out += span('number', m[0]);
+          else out += span('punct', m[0]);
+          last = re.lastIndex;
+        }
+        return out + esc(line.slice(last));
       }
       if (lang === 'yaml') {
         if (/^\s*#/.test(line)) return span('comment', line);
@@ -850,13 +855,18 @@
         return esc(line);
       }
       if (lang === 'xml') {
-        return line.replace(/(<!--[\s\S]*?-->)|(<\/?[A-Za-z_][\w:.-]*)|(\/?>)|([A-Za-z_][\w:.-]*)(\s*=\s*)("[^"]*"|'[^']*')/g, (m, com, tag, end, attr, eq, val) => {
-          if (com) return span('comment', com);
-          if (tag) return span('tag', tag);
-          if (end) return span('punct', end);
-          if (attr) return span('attr', attr) + span('punct', eq) + span('string', val);
-          return esc(m);
-        });
+        const re = /(<!--[\s\S]*?-->)|(<\/?[A-Za-z_][\w:.-]*)|(\/?>)|([A-Za-z_][\w:.-]*)(\s*=\s*)("[^"]*"|'[^']*')/g;
+        let out = '', last = 0, m;
+        while ((m = re.exec(line)) !== null) {
+          if (m.index > last) out += esc(line.slice(last, m.index));
+          if (m[1]) out += span('comment', m[1]);
+          else if (m[2]) out += span('tag', m[2]);
+          else if (m[3]) out += span('punct', m[3]);
+          else if (m[4]) out += span('attr', m[4]) + span('punct', m[5]) + span('string', m[6]);
+          else out += esc(m[0]);
+          last = re.lastIndex;
+        }
+        return out + esc(line.slice(last));
       }
       if (lang === 'sql') {
         const re = /(--[^\n]*)|('(?:''|[^'])*')|(\b\d+(?:\.\d+)?\b)|([A-Za-z_][A-Za-z0-9_]*)/g;
@@ -946,7 +956,9 @@
 
     /* === Editorial Inline & Block Markdown Parser (estilo useLambda) === */
     function renderFilePill(label, fileUrl) {
-      const fpath = decodeURIComponent(fileUrl.replace(/^file:\/\//i, ''));
+      const rawPath = fileUrl.replace(/^file:\/\//i, '');
+      let fpath = rawPath;
+      try { fpath = decodeURIComponent(rawPath); } catch (_) { fpath = rawPath; }
       const low = fpath.toLowerCase();
       let ico = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>';
       if (low.endsWith('.md')) ico = '<span style="font-family:ui-monospace,monospace;font-size:10px;letter-spacing:-0.05em">M↓</span>';
@@ -956,7 +968,7 @@
     }
 
     function renderInline(text) {
-      const tokenRe = /(`[^`]+`|\[[^\]]+\]\((?:https?|file):\/\/[^)\s]+\)|\*\*(?:`[^`]+`|[^*]|\*(?!\*))+?\*\*|~~[^~]+~~|\*(?!\s)(?:`[^`]+`|[^*])+?\*)/g;
+      const tokenRe = /(`[^`]+`|\[[^\]]+\]\((?:https?|file):\/\/[^)\s]+\)|\*\*(?:`[^`]+`|[^*`]|\*(?!\*))+?\*\*|~~[^~]+~~|\*(?!\s)(?:`[^`]+`|[^*`])+?\*)/g;
       const parts = String(text || '').split(tokenRe);
       return parts.map(part => {
         if (!part) return '';
@@ -969,6 +981,13 @@
         }
         const linkM = part.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
         if (linkM) {
+          try {
+            const u = new URL(linkM[2]);
+            const h = (u.hostname || '').toLowerCase();
+            if (h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]' || h.endsWith('.localhost')) {
+              return esc(linkM[1]);
+            }
+          } catch (_) { return esc(linkM[1]); }
           return `<a class="md-link" href="${esc(linkM[2])}" target="_blank" rel="noopener noreferrer">${renderInline(linkM[1])}</a>`;
         }
         if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
@@ -1589,6 +1608,27 @@
         <div class="orch-list">${rows}</div>
       </details>`;
     }
+    async function decideChatApproval(btn, decision) {
+      const card = btn.closest('[data-approval-id]');
+      const apId = card ? (card.dataset.approvalId || '') : '';
+      if (!apId) return;
+      const btns = card.querySelectorAll('button');
+      btns.forEach(b => b.disabled = true);
+      const stEl = card.querySelector('.ap-status');
+      if (stEl) stEl.textContent = decision === 'approve' ? 'Executando...' : 'Rejeitando...';
+      try {
+        const res = await fetch('/api/approvals/decide', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ id: apId, decision }),
+        });
+        const d = await res.json();
+        if (stEl) stEl.textContent = d.message || d.error || (d.ok ? 'Concluído.' : 'Falha ao processar.');
+      } catch (e) {
+        if (stEl) stEl.textContent = 'Erro ao comunicar com o servidor.';
+        btns.forEach(b => b.disabled = false);
+      }
+    }
     function renderAssistantMsg(m) {
       const meta = m.meta || {};
       const kind = m.kind || meta.kind || 'chat';
@@ -1597,8 +1637,18 @@
       if (kind === 'blocked' || kind === 'permission_denied') {
         return `<div class="msg ai blocked">${stepsHtml}${md(content)}</div>`;
       }
+      if (kind === 'approval_needed') {
+        const ap = meta.approval || {};
+        const apId = ap.id || meta.approval_id || '';
+        const apBody = ap.body ? renderCodeBox(String(ap.body), 'text') : '';
+        const apDone = ap.status && ap.status !== 'pending';
+        const btns = apId && !apDone
+          ? `<div class="act-row" style="display:flex;gap:8px;margin-top:8px;"><button type="button" class="act-btn primary" onclick="decideChatApproval(this, 'approve')">Aprovar e Executar</button><button type="button" class="act-btn" onclick="decideChatApproval(this, 'reject')">Rejeitar</button></div><div class="ap-status muted" style="margin-top:6px;font-size:12px;"></div>`
+          : '';
+        return `<div class="msg ai approval-card" data-approval-id="${esc(apId)}">${stepsHtml}${md(content)}${apBody}${btns}</div>`;
+      }
       if (kind === 'scenarios' && meta.rows) {
-        const cards = meta.rows.map(r => `<div class="sc-card"><strong>${esc(r.name)} (${r.margin}%)</strong><div class="muted">Rec: ${fmt(r.revenue)}</div><div class="muted">Cus: ${fmt(r.cost)}</div><div class="ok">${fmt(r.profit)}/mês</div></div>`).join('');
+        const cards = meta.rows.map(r => `<div class="sc-card"><strong>${esc(r.name)} (${esc(r.margin)}%)</strong><div class="muted">Rec: ${fmt(r.revenue)}</div><div class="muted">Cus: ${fmt(r.cost)}</div><div class="ok">${fmt(r.profit)}/mês</div></div>`).join('');
         return `<div class="msg ai">${stepsHtml}${md(content)}<div class="sc-grid">${cards}</div><button class="act-btn" onclick="launch('files','documentos')">Abrir Documentos</button></div>`;
       }
       if (kind === 'doc') {

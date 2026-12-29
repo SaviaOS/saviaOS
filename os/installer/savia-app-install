@@ -24,6 +24,33 @@ require_known_pkg() {
   fi
 }
 
+PROTECTED_REMOVE_PKGS=" ufw bubblewrap podman ca-certificates sudo labwc greetd network-manager wpasupplicant openssh-server gnupg openssl python3 python3-minimal systemd systemd-sysv dbus dbus-user-session base-files libc6 bash dash apt dpkg "
+
+require_removable_pkg() {
+  local p="$1"
+  if [[ "$PROTECTED_REMOVE_PKGS" == *" $p "* ]]; then
+    echo "ERRO: remoção bloqueada para pacote essencial de segurança/sistema: $p" >&2
+    exit 2
+  fi
+  if command -v dpkg-query >/dev/null 2>&1; then
+    local meta
+    meta="$(dpkg-query -Wf '${Essential} ${Priority}\n' -- "$p" 2>/dev/null || true)"
+    if [[ "$meta" == yes\ * || "$meta" == *\ required ]]; then
+      echo "ERRO: remoção bloqueada para pacote essencial do sistema: $p" >&2
+      exit 2
+    fi
+  fi
+}
+
+make_private_tmp() {
+  local base="/run"
+  [[ -d "$base" && -w "$base" ]] || base="/tmp"
+  local d
+  d="$(mktemp -d "${base}/savia-store.XXXXXX")"
+  chmod 700 "$d"
+  echo "$d"
+}
+
 refresh_apt_if_stale() {
   local stamp="/var/lib/apt/periodic/update-success-stamp"
   local lists="/var/lib/apt/lists"
@@ -73,6 +100,7 @@ case "$CMD" in
     fi
     for p in "$@"; do validate_pkg "$p"; done
     for p in "$@"; do require_known_pkg "$p"; done
+    for p in "$@"; do require_removable_pkg "$p"; done
     echo "[savia-store] Removendo via APT ($*)"
     apt-get remove -y -- "$@"
     refresh_desktop_icons
@@ -80,25 +108,32 @@ case "$CMD" in
     ;;
 
   install-vscode)
-    VS_OS="linux-deb-x64"
-    [[ "$ARCH" == "arm64" ]] && VS_OS="linux-deb-arm64"
-    TMP_DEB="/tmp/savia-vscode-${ARCH}.deb"
-    echo "[savia-store] Baixando Visual Studio Code oficial (${ARCH})..."
-    curl -fL "https://code.visualstudio.com/sha/download?build=stable&os=${VS_OS}" -o "$TMP_DEB"
-    refresh_apt_if_stale
-    echo "[savia-store] Instalando pacote oficial VS Code..."
-    apt-get install -y "$TMP_DEB"
-    rm -f "$TMP_DEB"
+    TMP_DIR="$(make_private_tmp)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+    echo "[savia-store] Configurando repositório APT oficial assinado do Visual Studio Code..."
+    mkdir -p /usr/share/keyrings /etc/apt/sources.list.d
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      "https://packages.microsoft.com/keys/microsoft.asc" -o "${TMP_DIR}/microsoft.asc"
+    gpg --batch --yes --dearmor -o /usr/share/keyrings/microsoft-archive-keyring.gpg "${TMP_DIR}/microsoft.asc"
+    chmod 0644 /usr/share/keyrings/microsoft-archive-keyring.gpg
+    printf 'deb [arch=%s signed-by=/usr/share/keyrings/microsoft-archive-keyring.gpg] https://packages.microsoft.com/repos/code stable main\n' "$ARCH" \
+      > /etc/apt/sources.list.d/vscode.list
+    chmod 0644 /etc/apt/sources.list.d/vscode.list
+    apt-get update -qq
+    apt-get install -y -- code
     refresh_desktop_icons
     echo "[savia-store] DONE"
     ;;
 
   install-obsidian)
-    TMP_DEB="/tmp/savia-obsidian-${ARCH}.deb"
+    TMP_DIR="$(make_private_tmp)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+    TMP_DEB="${TMP_DIR}/obsidian-${ARCH}.deb"
     echo "[savia-store] Buscando última release oficial do Obsidian (${ARCH})..."
-    URL="$(python3 - "$ARCH" <<'PY'
+    META="$(python3 - "$ARCH" <<'PY'
 import json, sys, urllib.request
 arch = sys.argv[1]
+prefix = "https://github.com/obsidianmd/obsidian-releases/releases/download/"
 req = urllib.request.Request(
     "https://api.github.com/repos/obsidianmd/obsidian-releases/releases/latest",
     headers={"User-Agent": "SaviaOS-Store/0.2"},
@@ -107,28 +142,46 @@ with urllib.request.urlopen(req, timeout=15) as r:
     rel = json.loads(r.read().decode("utf-8"))
 for a in rel.get("assets", []):
     nm = (a.get("name") or "").lower()
-    if nm.endswith(".deb") and (arch in nm or (arch == "amd64" and "arm64" not in nm)):
-        print(a["browser_download_url"])
+    url = str(a.get("browser_download_url") or "")
+    if nm.endswith(".deb") and url.startswith(prefix) and (arch in nm or (arch == "amd64" and "arm64" not in nm)):
+        dig = str(a.get("digest") or "")
+        sha = dig.split(":", 1)[1].lower() if dig.lower().startswith("sha256:") else ""
+        print(f"{url}|{sha}")
         raise SystemExit(0)
 raise SystemExit(1)
 PY
 )"
-    if [[ -z "$URL" ]]; then
-      echo "ERRO: não encontrei pacote .deb do Obsidian para ${ARCH}" >&2
+    URL="${META%%|*}"
+    EXPECTED_SHA="${META#*|}"
+    if [[ -z "$URL" || "$URL" != https://github.com/obsidianmd/obsidian-releases/releases/download/* ]]; then
+      echo "ERRO: URL oficial do Obsidian inválida ou não encontrada para ${ARCH}" >&2
       exit 1
     fi
     echo "[savia-store] Baixando ${URL}..."
-    curl -fL "$URL" -o "$TMP_DEB"
+    curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 "$URL" -o "$TMP_DEB"
+    if [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "${EXPECTED_SHA}  ${TMP_DEB}" | sha256sum -c -
+    fi
     refresh_apt_if_stale
-    apt-get install -y "$TMP_DEB"
-    rm -f "$TMP_DEB"
+    apt-get install -y -- "$TMP_DEB"
     refresh_desktop_icons
     echo "[savia-store] DONE"
     ;;
 
   install-tailscale)
-    echo "[savia-store] Instalando Tailscale oficial..."
-    curl -fsSL https://tailscale.com/install.sh | sh
+    echo "[savia-store] Configurando repositório APT oficial assinado do Tailscale..."
+    mkdir -p /usr/share/keyrings /etc/apt/sources.list.d
+    CODENAME="$(. /etc/os-release 2>/dev/null && echo "${VERSION_CODENAME:-trixie}" || echo "trixie")"
+    [[ "$CODENAME" =~ ^[a-z]+$ ]] || CODENAME="trixie"
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      "https://pkgs.tailscale.com/stable/debian/${CODENAME}.noarmor.gpg" \
+      -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+    chmod 0644 /usr/share/keyrings/tailscale-archive-keyring.gpg
+    printf 'deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian %s main\n' "$CODENAME" \
+      > /etc/apt/sources.list.d/tailscale.list
+    chmod 0644 /etc/apt/sources.list.d/tailscale.list
+    apt-get update -qq
+    apt-get install -y -- tailscale
     echo "[savia-store] DONE"
     ;;
 

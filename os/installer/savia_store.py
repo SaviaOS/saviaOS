@@ -23,7 +23,7 @@ from typing import Any
 
 import savia_apps
 
-_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,63}$")
+_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,62}[a-z0-9+.]$")
 _INSTALLER_BIN = Path("/usr/local/bin/savia-app-install")
 
 _JOBS_LOCK = threading.Lock()
@@ -370,8 +370,11 @@ def _run_install_job(job_id: str, cmd: list[str]) -> None:
                     STORE_JOBS[job_id]["log"] = "\n".join(lines[-40:])
         rc = proc.wait()
         savia_apps.invalidate_caches()
-        # Gently signal dock to refresh icons/running state
-        subprocess.run(["pkill", "-USR2", "-f", "savia-dock|aios-dock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Gently signal dock to refresh icons/running state (scoped to current UID)
+        subprocess.run(
+            ["pkill", "-USR2", "-u", str(os.getuid()), "-f", r"^([^ ]*/)?python3(\.[0-9]+)? /usr/local/bin/(savia|aios)-dock($| )"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
         with _JOBS_LOCK:
             if job_id in STORE_JOBS:
                 STORE_JOBS[job_id]["status"] = "done" if rc == 0 else "error"
@@ -444,7 +447,19 @@ def launch_store_app(app_id: str = "", desktop_id: str = "") -> dict[str, Any]:
     """Launches a catalog or installed desktop app and automatically brings its window to the front."""
     if app_id and app_id in CATALOG_BY_ID:
         app = CATALOG_BY_ID[app_id]
-        entry = savia_apps.find_desktop_for_app_id(app.get("app_id") or app.get("bin") or "")
+        # Prefer system-owned .desktop entries over user-writable ~/.local/share/applications
+        home_apps = str((Path.home() / ".local/share/applications").resolve())
+        cand_ids = {str(x).lower() for x in (app.get("app_id"), app.get("bin")) if x}
+        entry = None
+        for e in savia_apps.scan_desktop_entries():
+            df = str(Path(e.get("desktop_file", "")).resolve())
+            if df.startswith(home_apps + "/"):
+                continue
+            if {e["id"].lower(), e["bin"].lower(), e["wm_class"].lower()} & cand_ids:
+                entry = e
+                break
+        if entry is None:
+            entry = savia_apps.find_desktop_for_app_id(app.get("app_id") or app.get("bin") or "")
         if entry and entry.get("exec"):
             cmd = (["foot", "-e"] + entry["exec"]) if entry.get("terminal") else entry["exec"]
             return savia_apps.focus_or_launch(cmd, app_id=app.get("app_id", ""), wm_class=entry.get("wm_class", ""))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -60,6 +61,8 @@ def read_locale() -> tuple[str, str]:
     norm = raw.replace(".utf8", ".UTF-8")
     if "." not in norm and "_" in norm:
         norm = norm + ".UTF-8"
+    if not re.fullmatch(r"[A-Za-z0-9_.@-]{2,64}", norm):
+        return "en_US.UTF-8", "fallback"
     return norm, src
 
 
@@ -1593,7 +1596,14 @@ def render_i18n_js(current_locale: str | None = None) -> str:
         "dict": WEB_DICT,
         "patterns": WEB_PATTERNS,
     }
-    data_json = json.dumps(payload, ensure_ascii=False)
+    data_json = (
+        json.dumps(payload, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
     return f"""(function () {{
   const DATA = {data_json};
   let curLang = DATA.lang || 'pt';
@@ -1607,7 +1617,7 @@ def render_i18n_js(current_locale: str | None = None) -> str:
     if (!el || el.nodeType !== 1) return false;
     if (SKIP_TAGS.has(el.tagName)) return true;
     if (el.isContentEditable) return true;
-    if (el.closest && el.closest('[data-no-i18n], .md, .msg-body, .bubble-user, .doc-editor, .editor-area, .cm-editor, #editor, .file-name, .entry-name, .doc-name')) {{
+    if (el.closest && el.closest('[data-no-i18n], .md, .md-body, .msg-body, .msg.ai, .msg.user, .bubble-user, .doc-editor, .editor-area, .cm-editor, #editor, .file-name, .entry-name, .doc-name, .tile-name, .list-name, .insp-title, .insp-preview')) {{
       return true;
     }}
     return false;
@@ -1647,7 +1657,7 @@ def render_i18n_js(current_locale: str | None = None) -> str:
   function translateAttrs(el) {{
     if (!el || el.nodeType !== 1) return;
     if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE' || el.tagName === 'SVG') return;
-    if (el.closest && el.closest('[data-no-i18n], .md, .msg-body, .bubble-user, .doc-editor, .editor-area, .cm-editor')) return;
+    if (el.closest && el.closest('[data-no-i18n], .md, .md-body, .msg-body, .msg.ai, .msg.user, .bubble-user, .doc-editor, .editor-area, .cm-editor, .tile-name, .list-name, .insp-title, .insp-preview')) return;
     const attrs = ['placeholder', 'title', 'aria-label'];
     let saved = ORIG_ATTR.get(el);
     for (let i = 0; i < attrs.length; i++) {{

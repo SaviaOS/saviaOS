@@ -6,17 +6,27 @@ if [ "${SAVIAOS_CLUSTER_TOKEN:-}" = "troque-por-um-token-aleatorio-forte" ]; the
   echo "ERRO: SAVIAOS_CLUSTER_TOKEN ainda é o exemplo público. Gere outro: openssl rand -hex 24" >&2
   exit 1
 fi
+if [ -z "${SAVIAOS_CLUSTER_TOKEN:-}" ] || [ "${#SAVIAOS_CLUSTER_TOKEN}" -lt 16 ]; then
+  echo "ERRO: SAVIAOS_CLUSTER_TOKEN ausente ou menor que 16 caracteres. Gere com: openssl rand -hex 24" >&2
+  exit 1
+fi
 
 mkdir -p /root/.config/saviaos
-cat > /root/.config/saviaos/mesh.json <<EOF
-{
-  "share_compute": true,
-  "model": "${SAVIAOS_MODEL:-qwen2.5:14b}",
-  "manual_peers": [],
-  "cluster_token": "${SAVIAOS_CLUSTER_TOKEN:-}"
+chmod 700 /root/.config/saviaos
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+p = Path("/root/.config/saviaos/mesh.json")
+cfg = {
+    "share_compute": True,
+    "model": os.environ.get("SAVIAOS_MODEL", "qwen2.5:14b"),
+    "manual_peers": [],
+    "cluster_token": os.environ.get("SAVIAOS_CLUSTER_TOKEN", ""),
 }
-EOF
-chmod 600 /root/.config/saviaos/mesh.json
+fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, indent=2)
+PY
 
 # TLS 1.3 (HTTPS) nativo com certificado ECDSA P-256 + fingerprint SHA-256 para pinning
 if [ "${SAVIAOS_TLS:-1}" = "1" ]; then
