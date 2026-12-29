@@ -101,6 +101,7 @@ echo " SHA-256 Pin     : ${PIN}"
 echo " Convite (cole em Ajustes -> Motores de IA -> Parear):"
 echo " ${INVITE_URI}"
 echo " Token do cluster (não é impresso): SAVIAOS_CLUSTER_TOKEN ou cluster_token em ${MESH_JSON}"
+echo " Cole o convite e, no campo Token, cole o cluster_token deste arquivo."
 echo "=================================================================="
 
 export SAVIAOS_NODE_ONLY=1
