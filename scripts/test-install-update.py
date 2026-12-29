@@ -4,12 +4,16 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
+import urllib.request
 from pathlib import Path
+from unittest import mock
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 sys.dont_write_bytecode = True
@@ -57,6 +61,46 @@ def test_updater_reports_signature_policy(tmp: Path) -> None:
         assert mod.check_release()["ed25519_enforced"] is False
     finally:
         del os.environ["SAVIAOS_ALLOW_UNSIGNED_OTA"]
+
+
+def test_settings_api_keeps_saved_channel(tmp: Path) -> None:
+    fake = {"/etc/saviaos-updater.json": tmp / "etc.json", "/etc/saviaos-version": tmp / "version",
+            "/usr/local/bin/savia-update": tmp / "savia-update"}
+    fake["/usr/local/bin/savia-update"].touch()
+    fake["/etc/saviaos-version"].write_text("0.2.0\n")
+    home_cfg = tmp / ".config/saviaos/updater.json"
+    with mock.patch.dict(os.environ, {"HOME": str(tmp)}):
+        os.environ.pop("SAVIAOS_NODE_ONLY", None)
+        spec = importlib.util.spec_from_file_location("savia_ui_srv_install_test", REPO_DIR / "os/installer/savia-ui-server.py")
+        srv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(srv)
+        httpd = srv.ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+        def post(body: dict) -> tuple[dict, list]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{httpd.server_port}/api/system/update/config", data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json", "X-Savia-Local": srv.LOCAL_API_TOKEN},
+            )
+            with mock.patch.object(srv, "Path", lambda *a: fake.get(str(a[0]), Path(*a))), \
+                    mock.patch.object(srv.subprocess, "run") as run:
+                res = json.load(urllib.request.urlopen(req, timeout=5))
+            return res, run.call_args.args[0]
+
+        try:
+            fake["/etc/saviaos-updater.json"].write_text('{"auto_update": false, "channel": "beta"}')
+            res, cmd = post({"auto_update": True})
+            assert res["channel"] == "beta" and "--channel" not in cmd, (res, cmd)
+            assert json.loads(home_cfg.read_text()) == {"auto_update": True, "channel": "beta"}
+            res, cmd = post({"auto_update": True, "channel": "stable"})
+            assert res["channel"] == "stable" and cmd[-2:] == ["--channel", "stable"], (res, cmd)
+            # Sem o arquivo em /etc vale o do usuário (gravado acima)
+            fake["/etc/saviaos-updater.json"].unlink()
+            home_cfg.write_text('{"auto_update": true, "channel": "beta"}')
+            assert post({"auto_update": False})[0]["channel"] == "beta"
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 def test_app_install_rejects_apt_syntax(tmp: Path) -> None:
@@ -126,7 +170,7 @@ def test_utm_payload() -> None:
 
 
 def main() -> int:
-    for test in (test_updater_config, test_updater_reports_signature_policy, test_app_install_rejects_apt_syntax, test_mesh_token):
+    for test in (test_updater_config, test_updater_reports_signature_policy, test_settings_api_keeps_saved_channel, test_app_install_rejects_apt_syntax, test_mesh_token):
         with tempfile.TemporaryDirectory(prefix="savia-install-") as td:
             test(Path(td))
         print(f"[PASS] {test.__name__}")

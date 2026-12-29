@@ -6920,15 +6920,24 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/system/update/config":
             auto_upd = bool(data.get("auto_update", True))
-            channel = str(data.get("channel", "beta" if "beta" in (Path("/etc/saviaos-version").read_text().strip() if Path("/etc/saviaos-version").exists() else "") else "stable"))
-            payload = json.dumps({"auto_update": auto_upd, "channel": channel}, indent=2) + "\n"
             ucfg = HOME / ".config/saviaos/updater.json"
+            new_channel = data.get("channel") if data.get("channel") in ("stable", "beta") else ""
+            channel = new_channel or "stable"
+            if not new_channel:
+                # Mesma precedência do savia-update: /etc antes do arquivo do usuário
+                for saved in (Path("/etc/saviaos-updater.json"), ucfg):
+                    try:
+                        channel = str(json.loads(saved.read_text(encoding="utf-8")).get("channel", "stable"))
+                        break
+                    except Exception:
+                        continue
+            payload = json.dumps({"auto_update": auto_upd, "channel": channel}, indent=2) + "\n"
             ucfg.parent.mkdir(parents=True, exist_ok=True)
             ucfg.write_text(payload, encoding="utf-8")
             updater = Path("/usr/local/bin/savia-update")
             if updater.exists():
                 try:
-                    subprocess.run(["sudo", "-n", str(updater), "config", "--auto", "true" if auto_upd else "false", *(["--channel", channel] if channel in ("stable", "beta") else [])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                    subprocess.run(["sudo", "-n", str(updater), "config", "--auto", "true" if auto_upd else "false", *(["--channel", new_channel] if new_channel else [])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
                 except Exception:
                     pass
             self._json(200, {"ok": True, "auto_update": auto_upd, "channel": channel})
