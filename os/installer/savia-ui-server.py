@@ -11,6 +11,7 @@ import concurrent.futures
 import configparser
 import csv
 import email
+import fcntl
 import hashlib
 import hmac
 import http.client
@@ -29,6 +30,7 @@ import shutil
 import smtplib
 import socket
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -96,16 +98,35 @@ NODE_ID_PATH = CFG_DIR / "node-id"
 LOCAL_TOKEN_PATH = CFG_DIR / "local_token"
 
 
+def _read_local_api_token() -> str:
+    """Token já persistido, ou "" se ausente, malformado ou se outro usuário pode tê-lo lido/escrito."""
+    try:
+        fd = os.open(str(LOCAL_TOKEN_PATH), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.geteuid():
+                return ""
+            tok = fh.read(128).strip().decode("ascii", "replace")
+    except OSError:
+        return ""
+    return tok if re.fullmatch(r"[0-9a-f]{64}", tok) else ""
+
+
 def ensure_local_api_token() -> str:
-    """Gera/persiste token local 256-bit (chmod 0600) exigido em POST /api/* contra CSRF e Origin: null."""
+    """Reusa (ou gera) o token local 256-bit (chmod 0600) exigido em POST /api/* contra CSRF e Origin: null.
+    Precisa sobreviver a restart: as janelas abertas carregam o token embutido no HTML."""
     env_tok = (os.environ.get("SAVIAOS_LOCAL_API_TOKEN") or "").strip()
-    if env_tok and len(env_tok) >= 16:
-        tok = env_tok
-    else:
-        tok = pysecrets.token_hex(32)
+    tok = env_tok if len(env_tok) >= 16 else pysecrets.token_hex(32)
+    lock_fd = -1
     try:
         CFG_DIR.mkdir(parents=True, exist_ok=True)
         os.chmod(CFG_DIR, 0o700)
+        # Dois starts simultâneos precisam terminar com o mesmo token
+        lock_fd = os.open(str(CFG_DIR), os.O_RDONLY)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        saved = _read_local_api_token()
+        if saved and tok != env_tok:
+            return saved
         tmp = LOCAL_TOKEN_PATH.with_suffix(".tmp")
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -114,6 +135,9 @@ def ensure_local_api_token() -> str:
         os.chmod(LOCAL_TOKEN_PATH, 0o600)
     except Exception:
         pass
+    finally:
+        if lock_fd >= 0:
+            os.close(lock_fd)
     return tok
 
 
@@ -1927,6 +1951,30 @@ _AUTH_FAILS: dict[str, list[float]] = {}
 
 def _is_loopback_ip(ip: str) -> bool:
     return str(ip or "") in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+
+def _proc_tcp_endpoint(host: str, port: int) -> str:
+    """Endereço no formato de /proc/net/tcp6 (IPv4 vira ::ffff:a.b.c.d)."""
+    packed = ipaddress.IPv6Address(host if ":" in host else f"::ffff:{host}").packed
+    return "".join(f"{w:08X}" for w in struct.unpack("=4I", packed)) + f":{port:04X}"
+
+
+def _peer_is_same_user(peer: tuple, local: tuple) -> bool:
+    """True se o socket cliente em loopback pertence ao UID deste servidor. Não separa processos do mesmo usuário."""
+    if not sys.platform.startswith("linux"):
+        return True
+    want = [_proc_tcp_endpoint(*peer[:2]), _proc_tcp_endpoint(*local[:2])]
+    for table, prefix in (("tcp", _proc_tcp_endpoint("0.0.0.0", 0)[:24]), ("tcp6", "")):
+        try:
+            rows = Path("/proc/net", table).read_text(encoding="ascii").splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            col = row.split()
+            # Só ESTABLISHED (01): socket já fechado pelo cliente aparece com UID 0
+            if [prefix + col[1], prefix + col[2]] == want and col[3] == "01":
+                return int(col[7]) == os.geteuid()
+    return False
 
 
 def _is_sensitive_path(p: Path) -> bool:
@@ -5884,7 +5932,8 @@ class Handler(BaseHTTPRequestHandler):
             if origin and not self._is_allowed_local_origin(origin):
                 self._json(403, {"error": "cross-origin blocked"})
                 return
-            if path.startswith("/api/") and sfs == "cross-site":
+            # O callback OAuth chega por redirect do provedor (sempre cross-site); quem o protege é o `state` de uso único
+            if path.startswith("/api/") and sfs == "cross-site" and path != "/api/mcp/oauth/callback":
                 self._json(403, {"error": "cross-site blocked"})
                 return
         if path == "/i18n.js":
@@ -7475,6 +7524,12 @@ class SafeTLSHTTPServer(ThreadingHTTPServer):
             except OSError:
                 pass
         super().server_bind()
+
+    def verify_request(self, request, client_address):
+        # Loopback é compartilhado por todos os usuários da máquina: na UI/API local só entra o dono do servidor
+        if self._mesh_only or not _is_loopback_ip(client_address[0]):
+            return True
+        return _peer_is_same_user(client_address, request.getsockname())
 
     def process_request_thread(self, request, client_address):
         if self._tls_ctx is not None:
