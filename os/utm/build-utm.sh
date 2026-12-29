@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Constrói a VM pré-instalada pronta para boot imediato no UTM 4.x: os/utm/SaviaOS.utm
 # Personaliza o rootfs Debian 13 ARM64 diretamente em chroot (zero cloud-init, zero tela azul,
-# zero espera no 1o boot): sobe direto no Wayland (Sway) + SaviaOS Shell + SSH (localhost:2222).
+# zero espera no 1o boot): sobe direto no Wayland (Sway) + SaviaOS Shell.
+# SSH fica desativado; SAVIAOS_UTM_SSH=1 ativa com senha em localhost:2222.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,6 +27,7 @@ rm -rf "$BUNDLE"
 mkdir -p "$DATA_DIR"
 
 docker run --rm --privileged --platform linux/arm64 \
+  -e SAVIAOS_UTM_SSH="${SAVIAOS_UTM_SSH:-0}" \
   -v "${REPO_DIR}:/work" \
   debian:trixie-slim bash -c '
 set -euo pipefail
@@ -122,10 +124,12 @@ Name=en* eth*
 DHCP=yes
 EOF
 
-# SSH com senha liberado para acesso local (127.0.0.1:2222)
-cat > "${MNT}/etc/ssh/sshd_config.d/99-saviaos.conf" << "EOF"
-PasswordAuthentication yes
-KbdInteractiveAuthentication yes
+# Login SSH por senha só com opt-in do builder (prefixo 10-: no sshd vale o primeiro valor)
+SSH_AUTH=no
+[[ "$SAVIAOS_UTM_SSH" == "1" ]] && SSH_AUTH=yes
+cat > "${MNT}/etc/ssh/sshd_config.d/10-saviaos.conf" << EOF
+PasswordAuthentication ${SSH_AUTH}
+KbdInteractiveAuthentication ${SSH_AUTH}
 EOF
 
 echo "savia" > "${MNT}/etc/hostname"
@@ -180,12 +184,18 @@ rm -f /tmp/artcraft.deb
 id -u saviaos >/dev/null 2>&1 || useradd -m -d /home/savia -s /bin/bash -G sudo,video,input,render,audio saviaos
 usermod -aG _seatd saviaos 2>/dev/null || true
 echo saviaos:saviaos | chpasswd
-echo \"saviaos ALL=(ALL) NOPASSWD:ALL\" > /etc/sudoers.d/saviaos
-chmod 0440 /etc/sudoers.d/saviaos
+# Senha pública: o labwc/autostart exige a troca (sudo do grupo sudo pede senha)
+chage -d 1970-01-02 saviaos
 
 ssh-keygen -A
 systemctl disable getty@tty1 cloud-init cloud-init-local cloud-config cloud-final 2>/dev/null || true
-systemctl enable systemd-networkd systemd-resolved ssh seatd greetd
+systemctl enable systemd-networkd systemd-resolved seatd greetd
+if [[ ${SAVIAOS_UTM_SSH} == 1 ]]; then
+  systemctl enable ssh
+else
+  systemctl disable ssh
+  systemctl disable ssh.socket 2>/dev/null || true
+fi
 
 ln -sf /usr/share/zoneinfo/America/Sao_Paulo /etc/localtime
 apt-get clean
@@ -300,6 +310,9 @@ fi
 VM_UUID="$(uuidgen)"
 DISK_UUID="$(uuidgen)"
 
+SSH_NOTE="SSH desativado (gere com SAVIAOS_UTM_SSH=1)"
+[[ "${SAVIAOS_UTM_SSH:-0}" == "1" ]] && SSH_NOTE="SSH: ssh -p 2222 saviaos@127.0.0.1"
+
 cat > "${BUNDLE}/config.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -350,7 +363,7 @@ cat > "${BUNDLE}/config.plist" <<EOF
 		<key>Name</key>
 		<string>Savia 0.1</string>
 		<key>Notes</key>
-		<string>Savia 0.1 (Distribuição Linux baseada em Debian 13 ARM64 + Wayland + Rust Core). SSH: ssh -p 2222 saviaos@127.0.0.1 (senha: saviaos). Web Shell: http://127.0.0.1:7777</string>
+		<string>Savia 0.1 (Distribuição Linux baseada em Debian 13 ARM64 + Wayland + Rust Core). Login inicial saviaos / saviaos (troque no 1o login). ${SSH_NOTE}. Web Shell: http://127.0.0.1:7777</string>
 		<key>UUID</key>
 		<string>${VM_UUID}</string>
 	</dict>

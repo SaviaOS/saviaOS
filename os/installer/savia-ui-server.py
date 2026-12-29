@@ -577,7 +577,8 @@ def check_remote_compute_policy(mcfg: dict | None = None) -> tuple[bool, str]:
     """Valida se este nó pode aceitar inferência remota sem violar segurança, bateria ou RAM do OS principal."""
     cfg = mcfg if mcfg is not None else load_mesh_cfg()
     is_node_only = os.environ.get("SAVIAOS_NODE_ONLY") == "1"
-    if not cfg.get("share_compute", False):
+    # Rodar como nó dedicado (SAVIAOS_NODE_ONLY) já é o opt-in: não depende do valor salvo pelo desktop.
+    if not is_node_only and not cfg.get("share_compute", False):
         return False, "compute_sharing_disabled"
     tok_s = str(cfg.get("cluster_token") or "").strip()
     if not tok_s:

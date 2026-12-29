@@ -42,7 +42,10 @@ fi
   exec /usr/local/bin/savia-hud >"${LOG_DIR}/savia-hud.log" 2>&1
 ) &
 
-# 4. Conta ainda com a senha pública do instalador (data gravada pelo install-savia.sh): pede a troca a cada login
-if passwd -S 2>/dev/null | grep -q ' 1970-01-02 '; then
-  foot -T "SaviaOS" sh -c 'echo "Sua senha ainda é a padrão (savia). Escolha uma nova:"; until passwd; do sleep 1; done' >/dev/null 2>&1 &
-fi
+# 4. Conta ainda com a senha pública do instalador (data gravada na instalação): a janela reabre até a troca
+(
+  while passwd -S 2>/dev/null | grep -q ' 1970-01-02 '; do
+    foot -T "SaviaOS" sh -c 'echo "Sua senha ainda é a padrão do SaviaOS. Escolha uma nova:"; until passwd; do sleep 1; done' >/dev/null 2>&1
+    sleep 2
+  done
+) &
