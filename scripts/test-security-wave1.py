@@ -327,7 +327,8 @@ def test_udp_nonce_replay_blocked_and_bwrap_tmpfs_sized(tmp: Path) -> None:
     assert mod._verify_udp_beacon(pkt, tok) is not None
     assert mod._verify_udp_beacon(pkt, tok) is None, "UDP beacon replay should be rejected"
     srv_src = SERVER_PY.read_text(encoding="utf-8")
-    assert srv_src.count('"--tmpfs", "/tmp", "--size", "67108864"') == 3
+    assert srv_src.count('"--size", "67108864", "--tmpfs", "/tmp"') == 3
+    assert '"--size", "67108864", "--tmpfs", "/tmp"' in (INSTALLER_DIR / "savia_mcp.py").read_text(encoding="utf-8")
     assert '"bash", "--noprofile", "--norc", "-c", cmd' in srv_src
 
 

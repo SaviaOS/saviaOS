@@ -364,7 +364,7 @@
       const next = !(updInfo ? updInfo.auto_update !== false : true);
       const res = await (await fetch('/api/system/update/config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ auto_update: next }) })).json();
       if (!updInfo) updInfo = { ok: true, current_version: '0.2.0-beta.4' };
-      if (res.ok) { updInfo.auto_update = next; updInfo.error = ''; } else updInfo.error = res.error;
+      if (res.ok) { updInfo.auto_update = next; updInfo.message = ''; updInfo.error = ''; } else { updInfo.message = ''; updInfo.error = res.error; }
       render();
     }
     async function applySystemUpdate() {

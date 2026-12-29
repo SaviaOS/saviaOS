@@ -1320,7 +1320,7 @@ def _mcp_stdio_session_call(srv: dict[str, Any], method: str, params: dict[str, 
             "--cap-drop", "ALL",
             "--ro-bind", "/", "/",
             "--dev", "/dev", "--proc", "/proc",
-            "--tmpfs", "/tmp", "--size", "67108864",
+            "--size", "67108864", "--tmpfs", "/tmp",
             "--bind", tmp_home, tmp_home,
         ]
         for rel in (

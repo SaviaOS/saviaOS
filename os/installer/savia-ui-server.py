@@ -1226,7 +1226,7 @@ def _compile_solidity_sandbox(code: str) -> tuple[bool | None, str]:
             "--ro-bind", "/usr", "/usr",
             "--ro-bind", "/lib", "/lib",
             "--ro-bind", "/bin", "/bin",
-            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--size", "67108864",
+            "--proc", "/proc", "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp",
             "--chdir", "/tmp",
         ] + solc_cmd
         if os.path.exists("/lib64"):
@@ -2663,7 +2663,7 @@ def _run_shell_in_bwrap(cmd: str, perms: dict | None = None, timeout: int = 20) 
             if os.path.exists(extra_ro):
                 run_cmd += ["--ro-bind", extra_ro, extra_ro]
         run_cmd += [
-            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--size", "67108864",
+            "--proc", "/proc", "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp",
             "--bind", str(DOCS_DIR), str(DOCS_DIR),
             "--chdir", str(DOCS_DIR),
             "bash", "--noprofile", "--norc", "-c", cmd,
@@ -2702,7 +2702,7 @@ def _run_python_in_bwrap(code: str) -> tuple[bool, str]:
         "--ro-bind", "/usr", "/usr",
         "--ro-bind", "/lib", "/lib",
         "--ro-bind", "/bin", "/bin",
-        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--size", "67108864",
+        "--proc", "/proc", "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp",
         "--chdir", "/tmp",
         "python3", "-I", "-c", full_code,
     ]
@@ -4806,8 +4806,13 @@ def _execute_approval(item: dict) -> dict:
         text, path = item["meta"]["text"], item["meta"].get("path")
         if path:
             DOCS_DIR.mkdir(parents=True, exist_ok=True)
-            Path(path).write_text(text + "\n", encoding="utf-8")
-            saved = f"Documento salvo em {Path(path).name}"
+            target = Path(path)
+            if target.is_symlink() or target.parent.resolve() != DOCS_DIR.resolve():
+                item["status"], item["decided_at"], item["result"] = "error", now_iso(), "Caminho de documento inválido."
+                log_audit("Usuário", "files_write", f"Bloqueado destino inválido: {path}", "BLOQUEADO")
+                return {"ok": False, "item": item, "error": item["result"]}
+            target.write_text(text + "\n", encoding="utf-8")
+            saved = f"Documento salvo em {target.name}"
         else:
             saved = _save_generated_doc(text).removeprefix("\n\n---\n")
         item["status"], item["decided_at"], item["result"] = ("approved" if saved else "error"), now_iso(), saved or "Não consegui salvar o documento."
@@ -5757,6 +5762,9 @@ def execute_os_action(action: str, arg: str, source: str = "Chat", bypass_ask: b
         if blocked:
             return blocked
         chosen = Path(arg)
+        if chosen.is_symlink() or _is_sensitive_path(chosen):
+            log_audit(source, "files_read", f"Bloqueado arquivo sensível/symlink: {arg}", "BLOQUEADO")
+            return _blocked_reply("files_read", "Acesso bloqueado: caminho sensível ou symlink não permitido.")
         try:
             txt = chosen.read_text(encoding="utf-8", errors="replace")[:3500]
         except OSError as exc:
@@ -8299,7 +8307,8 @@ if __name__ == "__main__":
         threading.Thread(target=_audio_rules_watcher, daemon=True).start()
         # Logo após o OTA de uma versão antiga: usa a regra sudoers uma última vez para o savia-update removê-la e instalar o polkit
         if not (shutil.which("pkexec") and shutil.which("lxpolkit")) and shutil.which("sudo") and Path("/usr/local/bin/savia-update").exists():
-            subprocess.Popen(["sudo", "-n", "/usr/local/bin/savia-update", "apply", "--auto"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _mig_proc = subprocess.Popen(["sudo", "-n", "/usr/local/bin/savia-update", "apply", "--auto"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            threading.Thread(target=_mig_proc.wait, daemon=True).start()
         local_host = os.environ.get("SAVIAOS_LOCAL_HOST", "127.0.0.1")
         local_port = int(os.environ.get("SAVIAOS_PORT", "7777"))
         _HTTP_SERVER = _create_http_server(local_host, local_port, tls_ctx=None, mesh_only=False)
