@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Valor de exemplo publicado em versões antigas do .env.example: qualquer um conhece
+if [ "${SAVIAOS_CLUSTER_TOKEN:-}" = "troque-por-um-token-aleatorio-forte" ]; then
+  echo "ERRO: SAVIAOS_CLUSTER_TOKEN ainda é o exemplo público. Gere outro: openssl rand -hex 24" >&2
+  exit 1
+fi
+
 mkdir -p /root/.config/saviaos
 cat > /root/.config/saviaos/mesh.json <<EOF
 {
