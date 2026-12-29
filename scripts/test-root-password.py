@@ -33,8 +33,8 @@ def test_no_passwordless_root() -> None:
             assert "ALL=(" not in txt, f"{f.name} cria regra sudoers"
             # A única exceção é o disparo da migração, que usa a regra antiga para removê-la
             assert len(re.findall(r'"sudo", "-n"', txt)) == (f.name == "savia-ui-server.py"), f.name
-    install = (INSTALLER / "install-savia.sh").read_text(encoding="utf-8")
-    assert re.search(r"^  .* polkitd pkexec lxpolkit \\$", install, re.M)
+    for script in (INSTALLER / "install-savia.sh", INSTALLER.parent / "utm/build-utm.sh"):
+        assert re.search(r"^  .* polkitd pkexec lxpolkit \\$", script.read_text(encoding="utf-8"), re.M), script.name
     assert re.search(r"^lxpolkit .*&$", (INSTALLER / "labwc/autostart").read_text(encoding="utf-8"), re.M)
 
 
@@ -121,9 +121,14 @@ def test_update_migrates_old_install(tmp: Path) -> None:
     autostart.write_text("#!/bin/sh\nsavia-dock &")
     (tmp / "etc.json").write_text('{"auto_update": false}')
     real_run, calls = subprocess.run, []
+    apt_rc, installed = 100, set()
 
     def run(cmd, **kw):
         calls.append(cmd)
+        if cmd[0] == "apt-get":
+            if "install" in cmd and apt_rc == 0:
+                installed.update(cmd[-3:])
+            return mock.Mock(returncode=apt_rc)
         if cmd[0] != "sh":
             return mock.Mock(returncode=0)
         assert kw.pop("user") == os.getuid() and kw.pop("extra_groups") == [], "o autostart é escrito como o dono"
@@ -131,8 +136,12 @@ def test_update_migrates_old_install(tmp: Path) -> None:
         return real_run(cmd, **kw)
 
     with mock.patch.multiple(upd, LEGACY_SUDOERS=rules, HOMES=tmp / "home", USER_CFG_CANDIDATES=[tmp / "etc.json"]), \
-            mock.patch.object(upd.os, "geteuid", lambda: 0), mock.patch.object(upd.shutil, "which", lambda _: None), \
+            mock.patch.object(upd.os, "geteuid", lambda: 0), mock.patch.object(upd.shutil, "which", lambda name: name if name in installed else None), \
             mock.patch.object(upd.subprocess, "run", run), mock.patch.object(sys, "argv", ["savia-update", "apply", "--auto"]):
+        assert upd.main() == 0
+        assert all(rule.exists() for rule in rules), "sem polkit, a regra antiga é o único caminho para tentar de novo"
+        apt_rc = 0
+        calls.clear()
         assert upd.main() == 0 and upd.main() == 0
     assert not any(rule.exists() for rule in rules), "regras NOPASSWD continuam ativas"
     assert calls[1][-3:] == ["polkitd", "pkexec", "lxpolkit"] and calls[2] == ["systemctl", "reload", "dbus"], calls
