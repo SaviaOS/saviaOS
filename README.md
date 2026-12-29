@@ -73,7 +73,7 @@ Technical transparency for early adopters and auditors:
   - The local desktop bridge (`127.0.0.1:7777`) enforces a per-session `X-Savia-Local` token (`~/.config/saviaos/local_token`, `0600`), strict `Host` validation, `Content-Type: application/json`, and blocks `Origin: null` and cross-site requests.
   - Approved `shell_exec`, Python, and `solc` commands run inside Bubblewrap (`bwrap --unshare-all`, no network, no access to `~/.config/saviaos`, writable scope restricted to `/tmp` and `~/Documentos`), plus the Rust destructive-command blocklist (`src/sandbox.rs`).
   - Model downloads use the **Ollama OCI registry (SHA-256 verified)** and optional HTTP webseed (`aria2c`); BitTorrent/magnet P2P distribution only activates when verified magnet links and SHA-256 hashes are published in `catalog/models.json`.
-  - The automated VM preseed (`preseed-auto.cfg`) omits `ssh-server` and expires the initial VM password at first login (`chage -d 0`); use the default interactive PC preseed (`preseed-pc.cfg`) on physical hardware.
+  - The automated VM preseed (`preseed-auto.cfg`) creates the public `savia` / `savia` account: the desktop asks for a new password at every login until you change it, and SSH password login is turned off (`openssh-server` is installed but disabled on every ISO install); use the default interactive PC preseed (`preseed-pc.cfg`) on physical hardware.
 
 ---
 
@@ -85,16 +85,17 @@ Technical transparency for early adopters and auditors:
    sudo dd if=saviaos-vX.Y.Z-intel-x86_64.iso of=/dev/sdX bs=4M status=progress oflag=sync
    ```
 2. Boot from the USB drive (UEFI or Legacy BIOS; disable *Secure Boot* in BIOS if needed).
-3. In the GRUB menu, select **`Instalar SaviaOS X.Y.Z (PC / Notebook - Escolher Disco e Wi-Fi)`**:
+3. In the GRUB menu (UEFI), select **`Instalar SaviaOS X.Y.Z (PC / Notebook - Escolher Disco e Wi-Fi)`**:
    - Lets you choose **Wi-Fi/Ethernet**, create your **user/password**, and safely pick the **disk/partition** (never wipes disks without confirmation).
    - If the screen flickers or turns black on older or NVIDIA GPUs, use **`Modo Seguro Video nomodeset`**.
+   - **Legacy BIOS** shows no menu: the PC installer above starts by itself after a few seconds. For the other modes, hold `Shift` at boot and type `savia-safe` (nomodeset) or `savia-auto` (automatic, wipes the disk) at the `boot:` prompt.
 4. Once finished and rebooted, the machine boots straight into the **Savia** Wayland desktop.
 
 > **Installation requirement:** an active internet connection (Wi-Fi or Ethernet), since the installer fetches up-to-date Debian 13 packages + `non-free-firmware` (Intel/AMD microcode, `iwlwifi`, SOF audio, Vulkan/VA-API) + the Wayland desktop stack.
 
 ### In a VM (UTM on Apple Silicon Mac, VirtualBox, QEMU)
 - Select `saviaos-vX.Y.Z-arm64.iso` (Apple Silicon Mac) or `saviaos-vX.Y.Z-intel-x86_64.iso` (x86_64).
-- In GRUB, you can pick **`Instalar SaviaOS X.Y.Z (Automatico - VM / Disco Dedicado)`** for a 100% unattended installation (default account: `savia` / password `savia`, changeable anytime after boot).
+- In GRUB, you can pick **`Instalar SaviaOS X.Y.Z (Automatico - VM / Disco Dedicado)`** for a 100% unattended installation (default account: `savia` / password `savia`; the desktop asks you to change it at first login).
 
 ---
 
@@ -109,7 +110,7 @@ Technical transparency for early adopters and auditors:
 
 ## Build Your Own ISOs from Source
 
-Requires Docker (works on Apple Silicon macOS and Linux):
+On macOS it requires Docker. On Linux it runs natively, without Docker, on Debian/Ubuntu (run it as root if `xorriso`, `cpio` or `cargo` are missing, so it can install them with `apt`):
 
 ```bash
 # Builds saviaos-vX.Y.Z-intel-x86_64.iso and saviaos-vX.Y.Z-arm64.iso + SHA256SUMS.txt
@@ -124,7 +125,7 @@ To spin up only a **Mesh node in Docker** on a VPS:
 
 ```bash
 cd os/docker
-cp .env.example .env 2>/dev/null || echo "SAVIAOS_CLUSTER_TOKEN=$(openssl rand -hex 24)" > .env
+[ -f .env ] || (umask 077; echo "SAVIAOS_CLUSTER_TOKEN=$(openssl rand -hex 24)" > .env)
 docker compose up -d --build
 ```
 

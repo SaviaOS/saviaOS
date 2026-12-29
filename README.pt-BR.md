@@ -73,7 +73,7 @@ Para transparência técnica com quem testa ou audita o código:
   - A bridge local (`127.0.0.1:7777`) exige token de sessão `X-Savia-Local` (`~/.config/saviaos/local_token`, `0600`), valida `Host` e `Content-Type: application/json`, e bloqueia `Origin: null` e requisições cross-site.
   - Comandos `shell_exec` aprovados, cálculos Python e `solc` rodam isolados em Bubblewrap (`bwrap --unshare-all`, sem rede, sem acesso a `~/.config/saviaos`, escrita restrita a `/tmp` e `~/Documentos`), além da trava destrutiva em Rust (`src/sandbox.rs`).
   - O download de modelos usa hoje o **registry OCI do Ollama (com SHA-256)** e webseed HTTP (`aria2c`); distribuição BitTorrent/magnet P2P só ativa quando houver links magnet + SHA-256 publicados em `catalog/models.json`.
-  - O preseed automático de VM (`preseed-auto.cfg`) não instala `ssh-server` e expira a senha inicial no primeiro login (`chage -d 0`); em PCs físicos use o modo interativo padrão (`preseed-pc.cfg`).
+  - O preseed automático de VM (`preseed-auto.cfg`) cria a conta pública `savia` / `savia`: o desktop pede uma senha nova a cada login até você trocar, e o login por senha via SSH fica desligado (o `openssh-server` é instalado, mas desativado, em toda instalação pela ISO); em PCs físicos use o modo interativo padrão (`preseed-pc.cfg`).
 
 ---
 
@@ -85,16 +85,17 @@ Para transparência técnica com quem testa ou audita o código:
    sudo dd if=saviaos-vX.Y.Z-intel-x86_64.iso of=/dev/sdX bs=4M status=progress oflag=sync
    ```
 2. Dê boot pelo pendrive (UEFI ou Legacy BIOS; se necessário, desative *Secure Boot* no BIOS).
-3. No menu GRUB, selecione **`Instalar SaviaOS X.Y.Z (PC / Notebook - Escolher Disco e Wi-Fi)`**:
+3. No menu GRUB (UEFI), selecione **`Instalar SaviaOS X.Y.Z (PC / Notebook - Escolher Disco e Wi-Fi)`**:
    - Permite escolher rede **Wi-Fi/Ethernet**, criar seu **usuário/senha** e escolher o **disco/partição** com segurança (não apaga discos sem confirmação).
    - Se a tela piscar/ficar preta em alguma GPU antiga ou NVIDIA, use **`Modo Seguro Video nomodeset`**.
+   - **Legacy BIOS** não mostra menu: o instalador para PC acima inicia sozinho após alguns segundos. Para os outros modos, segure `Shift` no boot e digite `savia-safe` (nomodeset) ou `savia-auto` (automático, apaga o disco) no prompt `boot:`.
 4. Ao concluir e reiniciar, a máquina entra direto no desktop Wayland da **Savia**.
 
 > **Requisito durante a instalação:** conexão com a internet (Wi-Fi ou cabo), pois o instalador baixa os pacotes atualizados do Debian 13 + firmware `non-free-firmware` (microcode Intel/AMD, `iwlwifi`, áudio SOF, Vulkan/VA-API) + ambiente Wayland.
 
 ### Em VM (UTM no Mac Apple Silicon, VirtualBox, QEMU)
 - Selecione `saviaos-vX.Y.Z-arm64.iso` (Mac Apple Silicon) ou `saviaos-vX.Y.Z-intel-x86_64.iso` (x86_64).
-- No GRUB, você pode usar **`Instalar SaviaOS X.Y.Z (Automatico - VM / Disco Dedicado)`** para instalação 100% desassistida (conta padrão: `savia` / senha `savia`, troca livre após o boot).
+- No GRUB, você pode usar **`Instalar SaviaOS X.Y.Z (Automatico - VM / Disco Dedicado)`** para instalação 100% desassistida (conta padrão: `savia` / senha `savia`; o desktop pede a troca no primeiro login).
 
 ---
 
@@ -109,7 +110,7 @@ Para transparência técnica com quem testa ou audita o código:
 
 ## Compilar suas próprias ISOs a partir do código
 
-Requer Docker (funciona no macOS Apple Silicon e em Linux):
+No macOS requer Docker. No Linux roda nativamente, sem Docker, em Debian/Ubuntu (execute como root se faltar `xorriso`, `cpio` ou `cargo`, para que ele os instale via `apt`):
 
 ```bash
 # Gera saviaos-vX.Y.Z-intel-x86_64.iso e saviaos-vX.Y.Z-arm64.iso + SHA256SUMS.txt
@@ -124,7 +125,7 @@ Para subir apenas um **nó Mesh em Docker** em uma VPS:
 
 ```bash
 cd os/docker
-cp .env.example .env 2>/dev/null || echo "SAVIAOS_CLUSTER_TOKEN=$(openssl rand -hex 24)" > .env
+[ -f .env ] || (umask 077; echo "SAVIAOS_CLUSTER_TOKEN=$(openssl rand -hex 24)" > .env)
 docker compose up -d --build
 ```
 
