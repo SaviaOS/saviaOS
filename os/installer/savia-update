@@ -243,6 +243,7 @@ def migrate_to_polkit() -> None:
         subprocess.run(["systemctl", "reload", "dbus"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # Sem polkit (ex.: offline), a regra antiga é o único caminho para tentar de novo
     if not has_polkit_prompt():
+        print("Migração para senha adiada: pkexec/lxpolkit não instalados; rode `sudo savia-update apply` com internet.", file=sys.stderr)
         return
     for rule in LEGACY_SUDOERS:
         rule.unlink(missing_ok=True)
