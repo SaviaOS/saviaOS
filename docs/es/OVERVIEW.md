@@ -99,7 +99,7 @@ cargo test
 cargo run -- doctor
 
 # 2. Build de la VM preinstalada para UTM (ARM64)
-bash os/utm/build-utm.sh
+bash os/utm/build-utm.sh   # SSH desactivado; SAVIAOS_UTM_SSH=1 activa SSH con contraseña
 
 # 3. Generar ISO oficial Debian 13 (amd64 o arm64 vía xorriso + cpio)
 bash os/installer/build-iso.sh amd64
