@@ -9,8 +9,17 @@ shift || true
 
 validate_pkg() {
   local p="$1"
-  if [[ ! "$p" =~ ^[a-z0-9][a-z0-9+.-]{1,63}$ ]]; then
+  # "-" no fim faz o apt-get install REMOVER o pacote
+  if [[ ! "$p" =~ ^[a-z0-9][a-z0-9+.-]{1,63}$ || "$p" == *- ]]; then
     echo "ERRO: nome de pacote inválido: $p" >&2
+    exit 2
+  fi
+}
+
+# Nome que não existe literalmente vira regex ou sufixo de ação (pkg+) no apt-get: exige nome exato
+require_known_pkg() {
+  if ! apt-cache pkgnames "$1" | grep -Fx -- "$1" >/dev/null; then
+    echo "ERRO: pacote não encontrado: $1" >&2
     exit 2
   fi
 }
@@ -50,8 +59,9 @@ case "$CMD" in
     fi
     for p in "$@"; do validate_pkg "$p"; done
     refresh_apt_if_stale
+    for p in "$@"; do require_known_pkg "$p"; done
     echo "[savia-store] Instalando via APT ($*)"
-    apt-get install -y --no-install-recommends "$@"
+    apt-get install -y --no-install-recommends -- "$@"
     refresh_desktop_icons
     echo "[savia-store] DONE"
     ;;
@@ -62,8 +72,9 @@ case "$CMD" in
       exit 2
     fi
     for p in "$@"; do validate_pkg "$p"; done
+    for p in "$@"; do require_known_pkg "$p"; done
     echo "[savia-store] Removendo via APT ($*)"
-    apt-get remove -y "$@"
+    apt-get remove -y -- "$@"
     refresh_desktop_icons
     echo "[savia-store] DONE"
     ;;
