@@ -1375,7 +1375,9 @@ def call_tool(
     bypass_review: bool = False,
     *,
     allowed_server_ids: list[str] | None = None,
+    always_review: bool = False,
 ) -> dict[str, Any]:
+    """always_review: aplica a política do conector e devolve needs_approval, sem executar."""
     with _STORE_LOCK:
         items = _load_raw_store()
         srv = next((s for s in items if s["id"] == server_id), None)
@@ -1395,19 +1397,18 @@ def call_tool(
     inferred_write = bool(tool_meta.get("inferredWrite", True)) or is_mcp_tool_write(tool_name, tool_meta)
     pmode = srv_copy.get("permissionMode", "request_review")
 
-    if inferred_write:
-        if pmode == "read_only":
-            return {"ok": False, "blocked": True, "error": f"A ferramenta '{tool_name}' é de escrita e o conector '{srv_copy['name']}' está em Somente Leitura."}
-        if pmode == "request_review" and not bypass_review:
-            return {
-                "ok": False,
-                "needs_approval": True,
-                "serverId": server_id,
-                "serverName": srv_copy["name"],
-                "toolName": tool_name,
-                "arguments": arguments or {},
-                "error": f"Confirmação necessária para executar '{tool_name}' em '{srv_copy['name']}' (modo Pedir Revisão).",
-            }
+    if inferred_write and pmode == "read_only":
+        return {"ok": False, "blocked": True, "error": f"A ferramenta '{tool_name}' é de escrita e o conector '{srv_copy['name']}' está em Somente Leitura."}
+    if always_review or (inferred_write and pmode == "request_review" and not bypass_review):
+        return {
+            "ok": False,
+            "needs_approval": True,
+            "serverId": server_id,
+            "serverName": srv_copy["name"],
+            "toolName": tool_name,
+            "arguments": arguments or {},
+            "error": f"Confirmação necessária para executar '{tool_name}' em '{srv_copy['name']}'.",
+        }
 
     t0 = time.monotonic()
     try:

@@ -261,6 +261,8 @@ DEFAULT_MODELS = {
     "openrouter": "google/gemini-2.5-flash",
 }
 
+AI_CLIS = {"antigravity": ("agy", ["-p"]), "codex": ("codex", ["exec"]), "claude": ("claude", ["-p"])}
+
 TOOLS_CATALOG = [
     {"id": "web_search", "name": "Busca Web e Dados em Tempo Real", "desc": "Consultar cotações (dólar, euro, cripto), clima, notícias e pesquisas rápidas na internet.", "risk": "baixo"},
     {"id": "files_read", "name": "Leitura de Arquivos", "desc": "Listar e ler arquivos dentro das pastas pessoais (~/Documentos e ~/Downloads).", "risk": "baixo"},
@@ -270,20 +272,21 @@ TOOLS_CATALOG = [
     {"id": "email_send", "name": "Envio e Resposta de E-mails", "desc": "Enviar respostas geradas pelos agentes. Recomendado deixar em Aprovar.", "risk": "alto"},
     {"id": "shell_exec", "name": "Execução de Comandos no Terminal", "desc": "Rodar comandos Linux sob sandbox bubblewrap. Recomendado apenas para usuários avançados.", "risk": "alto"},
     {"id": "containers", "name": "Containers (Docker / Podman)", "desc": "Iniciar, parar e inspecionar containers locais.", "risk": "alto"},
+    {"id": "ai_cli", "name": "Agentes de IA Externos (Claude, Codex, Antigravity)", "desc": "Rodar os CLIs @claude, @codex e @agy, que podem agir fora da sandbox do AIOS.", "risk": "alto"},
 ]
 
 PERMISSION_PRESETS = {
     "restrito": {
         "tools_master_enabled": True, "sandbox_bwrap": True, "block_destructive": True,
-        "tools": {"web_search": "allow", "files_read": "ask", "files_write": "deny", "desktop_apps": "ask", "email_read": "ask", "email_send": "deny", "shell_exec": "deny", "containers": "deny"},
+        "tools": {"web_search": "allow", "files_read": "ask", "files_write": "deny", "desktop_apps": "ask", "email_read": "ask", "email_send": "deny", "shell_exec": "deny", "containers": "deny", "ai_cli": "ask"},
     },
     "padrao": {
         "tools_master_enabled": True, "sandbox_bwrap": True, "block_destructive": True,
-        "tools": {"web_search": "allow", "files_read": "allow", "files_write": "ask", "desktop_apps": "allow", "email_read": "allow", "email_send": "ask", "shell_exec": "deny", "containers": "deny"},
+        "tools": {"web_search": "allow", "files_read": "allow", "files_write": "ask", "desktop_apps": "allow", "email_read": "allow", "email_send": "ask", "shell_exec": "deny", "containers": "deny", "ai_cli": "ask"},
     },
     "avancado": {
         "tools_master_enabled": True, "sandbox_bwrap": True, "block_destructive": True,
-        "tools": {"web_search": "allow", "files_read": "allow", "files_write": "allow", "desktop_apps": "allow", "email_read": "allow", "email_send": "ask", "shell_exec": "ask", "containers": "allow"},
+        "tools": {"web_search": "allow", "files_read": "allow", "files_write": "allow", "desktop_apps": "allow", "email_read": "allow", "email_send": "ask", "shell_exec": "ask", "containers": "allow", "ai_cli": "allow"},
     },
 }
 
@@ -1145,11 +1148,9 @@ def _render_clean_doc_html(title: str, md_body: str) -> str:
     )
 
 
-def _auto_save_generated_doc(user_msg: str, text: str) -> str:
-    """Quando o usuario pede para gerar um documento estruturado no desktop SaviaOS, salva em ~/Documentos e devolve rodape com links clicaveis."""
+def _auto_save_generated_doc(user_msg: str, text: str, chat_id: str = "") -> str:
+    """Quando o usuario pede para gerar um documento estruturado no desktop SaviaOS, salva em ~/Documentos (conforme files_write) e devolve o rodape."""
     if os.environ.get("SAVIAOS_NODE_ONLY") == "1" or os.path.exists("/.dockerenv"):
-        return ""
-    if check_tool_policy("files_write") != "allow":
         return ""
     if not text or len(text) < 1100:
         return ""
@@ -1157,6 +1158,24 @@ def _auto_save_generated_doc(user_msg: str, text: str) -> str:
         return ""
     if not re.search(r"^#{1,3}\s+", text, re.M):
         return ""
+    pol = check_tool_policy("files_write")
+    if pol == "allow":
+        return _save_generated_doc(text)
+    # Without a chat there is no card to approve it on.
+    return queue_document_save(user_msg, text, chat_id) if pol == "ask" and chat_id else ""
+
+
+def queue_document_save(request: str, text: str, chat_id: str, path: str = "") -> str:
+    """Guarda o texto já gerado; a aprovação salva exatamente ele. Retorna o rodapé da resposta."""
+    add_approval({
+        "kind": "create_doc", "title": f"Salvar documento: {request[:60]}", "subtitle": path or "Salvar arquivo na sua pasta Documentos",
+        "body": text, "meta": {"text": text, "path": path}, "chat_id": chat_id,
+    })
+    log_audit("Chat", "files_write", request, "PENDENTE")
+    return "\n\n---\nO arquivo aguarda sua aprovação para ser salvo em `~/Documentos/`."
+
+
+def _save_generated_doc(text: str) -> str:
     try:
         DOCS_DIR.mkdir(parents=True, exist_ok=True)
         m_h1 = re.search(r"^#{1,3}\s+(.+)$", text, re.M)
@@ -1606,14 +1625,26 @@ def add_approval(item: dict) -> dict:
 
 
 def add_mcp_approval(res: dict) -> dict:
-    """Enfileira para revisão a chamada que savia_mcp.call_tool devolveu com needs_approval."""
+    """Enfileira para revisão uma chamada de ferramenta (MCP ou nativa) devolvida com needs_approval."""
     return add_approval({
-        "kind": "mcp_call",
-        "title": f"MCP {res['serverName']} · {res['toolName']}",
-        "subtitle": "Ferramenta de escrita MCP aguardando revisão",
+        "kind": "builtin_tool" if res.get("builtin") else "mcp_call",
+        "title": f"{'Ferramenta' if res.get('builtin') else 'MCP'} {res['serverName']} · {res['toolName']}",
+        "subtitle": "Pedido pela IA",
         "body": json.dumps(res["arguments"], ensure_ascii=False, indent=2),
         "meta": {"serverId": res["serverId"], "toolName": res["toolName"], "arguments": res["arguments"]},
+        "chat_id": res.get("chatId", ""),
     })
+
+
+def queue_os_action(title: str, act: str, arg: str, source: str) -> dict:
+    """Guarda a ação para aprovação na tela; decide_approval executa exatamente este meta."""
+    meta = {"act": act, "arg": arg, "source": source}
+    with STATE_LOCK:
+        # finish() binds chat requests to their chat; a scheduled agent has none and must not queue twice.
+        ap = next((a for a in load_approvals() if a.get("status") == "pending" and a.get("meta") == meta and not a.get("chat_id")), None)
+        ap = ap or add_approval({"kind": "os_action", "title": title, "subtitle": f"Origem: {source}", "body": arg, "meta": meta})
+    log_audit(source, act, f"{arg} aguardando aprovação", "PENDENTE")
+    return {"kind": "approval_needed", "approval_id": ap["id"], "title": f"Aprovação necessária: {title}", "text": f"A ação **{title}** requer sua aprovação.", "approval": ap}
 
 
 def load_chats() -> list:
@@ -3797,7 +3828,8 @@ def detect_active_frontier(cfg: dict, secrets: dict) -> dict:
         guessed = "anthropic" if key.startswith("sk-ant-") else ("openrouter" if key.startswith("sk-or-") else ("openai" if key.startswith("sk-") else "gemini"))
         eff = (cfg.get("ai", {}).get("model") or "").strip() or DEFAULT_MODELS.get(guessed, "")
         return {"active": True, "enabled": True, "mode": "api", "engine": guessed, "label": f"{guessed.capitalize()} ({eff})"}
-    for e in detect_engines():
+    # The CLIs are agents that can act on the machine, so an automatic run needs the "allow" policy.
+    for e in detect_engines() if check_tool_policy("ai_cli") == "allow" else []:
         if e.get("id") in ("antigravity", "claude", "codex") and e.get("ready"):
             return {"active": True, "enabled": True, "mode": "cli", "engine": e["id"], "label": e["name"]}
     return {"active": False, "enabled": True, "mode": "open_mesh_autonomous", "engine": "", "label": "Modo Aberto Autônomo (sem Frontier)"}
@@ -3818,8 +3850,7 @@ def call_frontier_if_active(messages: list, system_prompt: str, cfg: dict, secre
                 return True, txt, lbl
             return False, "", ""
         if finfo["mode"] == "cli":
-            bmap = {"antigravity": ("agy", ["-p"]), "codex": ("codex", ["exec"]), "claude": ("claude", ["-p"])}
-            bname, flags = bmap[finfo["engine"]]
+            bname, flags = AI_CLIS[finfo["engine"]]
             bpath = find_bin(bname)
             if not bpath:
                 return False, "", ""
@@ -4523,13 +4554,18 @@ def draft_reply_for_email(mail: dict, rule: dict, cfg: dict, secrets: dict) -> s
     return f"Olá {sender_first},\n\nRecebi seu e-mail sobre \"{mail['subject']}\". {rule.get('instruction', '')}\nRetorno em breve!\n\nAbraço,\n{user_name}"
 
 
-def run_agent(agent_id: str, demo: bool = False, source: str = "Agente") -> dict:
+def run_agent(agent_id: str, demo: bool = False, source: str = "Agente", bypass_ask: bool = False) -> dict:
     agents = load_agents()
     agent = next((a for a in agents if a["id"] == agent_id), None)
     if not agent:
         return {"ok": False, "error": "Agente não encontrado."}
     cfg, secrets = load_config(), load_secrets()
     atype = agent.get("type", "custom")
+    tool = {"email": "email_read", "briefing": "web_search", "files": "files_read"}.get(atype)
+    canned_inbox = atype == "email" and (demo or not cfg.get("email", {}).get("email"))
+    if tool and not bypass_ask and not canned_inbox and check_tool_policy(tool) == "ask":
+        queued = queue_os_action("Rodar agente", "run_agent", agent_id, source)
+        return {"ok": False, "error": queued["text"], "queued": queued}
 
     if atype == "email":
         if check_tool_policy("email_read") == "deny":
@@ -4605,7 +4641,7 @@ def run_agent(agent_id: str, demo: bool = False, source: str = "Agente") -> dict
             f"• **{r['topic']}** — {r['subject']} ({r['action']})" for r in results
         ]
         if drafted:
-            lines.append(f"\nCriei **{drafted} rascunho(s)** na aba **Aprovações** para você revisar e liberar o envio.")
+            lines.append(f"\nCriei **{drafted} rascunho(s)** em **Ajustes → Privacidade & Aprovações** para você revisar e liberar o envio.")
         agent["last_run"], agent["last_summary"] = now_iso(), "\n".join(lines)
         agent["stats"] = {"read": agent.get("stats", {}).get("read", 0) + len(mails), "drafted": agent.get("stats", {}).get("drafted", 0) + drafted, "sent": agent.get("stats", {}).get("sent", 0) + sent}
         save_agents(agents)
@@ -4645,7 +4681,7 @@ def run_agent(agent_id: str, demo: bool = False, source: str = "Agente") -> dict
     agent["last_summary"] = text if ok else f"Rotina '{agent['name']}' registrada."
     agent["stats"] = {"runs": agent.get("stats", {}).get("runs", 0) + 1}
     save_agents(agents)
-    return {"ok": True, "agent": agent, "summary": agent["last_summary"]}
+    return {"ok": True, "agent": agent, "summary": agent["last_summary"], "failed": not ok}
 
 
 def _write_document(prompt: str) -> tuple[str, str]:
@@ -4672,7 +4708,9 @@ def _write_document(prompt: str) -> tuple[str, str]:
 def _apply_approval_edit(item: dict, body: str) -> str:
     """Leva o texto editado para o campo que será executado. Retorna o erro, ou vazio."""
     kind, meta = item.get("kind"), item.setdefault("meta", {})
-    if kind == "mcp_call":
+    if kind in ("os_action", "empty_trash"):
+        return "Esta ação não pode ser editada; recuse e peça de novo."
+    if kind in ("mcp_call", "builtin_tool"):
         try:
             args = json.loads(body)
         except (TypeError, ValueError):
@@ -4683,7 +4721,7 @@ def _apply_approval_edit(item: dict, body: str) -> str:
     elif kind == "shell_cmd":
         meta["cmd"] = str(body)
     elif kind == "create_doc":
-        meta["prompt"] = str(body)
+        meta["text" if "text" in meta else "prompt"] = str(body)
     item["body"] = body
     return ""
 
@@ -4705,25 +4743,61 @@ def decide_approval(approval_id: str, decision: str, edited_body: str = None) ->
         save_approvals(items)
     if decision != "approve":
         log_audit("Usuário", item.get("kind", "approval"), f"Descartou: {item.get('title') or item.get('action', '')}", "NEGADO")
+        _post_approval_result(item, {"kind": "chat", "title": "Aprovações", "text": f"Ação recusada: {item.get('title', '')}", "external": False})
         return {"ok": True, "item": item, "message": "Ação descartada."}
     try:
-        return _execute_approval(item)
+        res = _execute_approval(item)
+        _post_approval_result(item, res.pop("reply", None) or {"kind": "chat", "title": item.get("title", ""), "text": res.get("message") or res.get("error", "")})
+        return res
     finally:
         if item["status"] == "executing":  # raised midway: the effect is unknown, so no automatic retry
             item["status"] = "error"
             log_audit("Usuário", item.get("kind", "approval"), f"Falhou durante a execução: {approval_id}", "ERRO")
+            _post_approval_result(item, {"kind": "chat", "title": item.get("title", ""), "text": "A ação falhou durante a execução. Confira o que já foi feito antes de pedir de novo."})
         with STATE_LOCK:
             save_approvals([item if a["id"] == approval_id else a for a in load_approvals()])
+
+
+def _post_approval_result(item: dict, reply: dict) -> None:
+    """Mostra o resultado na conversa que pediu a ação."""
+    with STATE_LOCK:
+        chats = load_chats()
+        chat = next((c for c in chats if item.get("chat_id") and c["id"] == item["chat_id"]), None)
+        if chat is None:
+            return
+        chat["messages"].append({
+            "role": "assistant", "content": reply.get("text", ""), "kind": reply.get("kind", "chat"),
+            "meta": {"external": True, **{k: v for k, v in reply.items() if k != "text"}}, "ts": now_iso(),
+        })
+        chat["updated_at"] = now_iso()
+        save_chats(chats)
 
 
 def _execute_approval(item: dict) -> dict:
     cfg, secrets = load_config(), load_secrets()
     kind = item.get("kind")
-    if kind == "mcp_call":
+    # The other kinds check the policy in their own executor.
+    tool = {"email_reply": "email_send", "create_doc": "files_write", "shell_cmd": "shell_exec", "empty_trash": "files_write"}.get(kind)
+    if tool and check_tool_policy(tool) == "deny":
+        item["status"], item["decided_at"] = "error", now_iso()
+        log_audit("Usuário", tool, f"Bloqueado após aprovação: {item.get('title', '')}", "BLOQUEADO")
+        reply = _blocked_reply(tool)
+        return {"ok": False, "item": item, "error": reply["text"], "reply": reply}
+    if kind == "os_action":
         meta = item.get("meta", {})
-        res = savia_mcp.call_tool(meta.get("serverId", ""), meta.get("toolName", ""), meta.get("arguments") or {}, bypass_review=True)
+        reply = execute_os_action(str(meta.get("act", "")), str(meta.get("arg", "")), source=str(meta.get("source", "Usuário")), bypass_ask=True)
+        ok = reply.get("kind") not in ("blocked", "permission_denied") and not reply.get("failed")
+        item["status"], item["decided_at"], item["result"] = ("approved" if ok else "error"), now_iso(), str(reply.get("text", ""))[:2000]
+        log_audit("Usuário", "os_action", f"Aprovou {meta.get('act', '')}: {str(meta.get('arg', ''))[:80]}", "APROVADO" if ok else "ERRO")
+        return {"ok": ok, "item": item, "message": item["result"], "reply": reply}
+    if kind in ("mcp_call", "builtin_tool"):
+        meta = item.get("meta", {})
+        if kind == "builtin_tool":
+            res = savia_orchestrator._execute_builtin_tool(meta.get("toolName", ""), meta.get("arguments") or {}, builtin_tool_hooks(), bypass_ask=True)
+        else:
+            res = savia_mcp.call_tool(meta.get("serverId", ""), meta.get("toolName", ""), meta.get("arguments") or {}, bypass_review=True, allowed_server_ids=[meta.get("serverId", "")])
         item["status"], item["decided_at"] = ("executed" if res.get("ok") else "error"), now_iso()
-        log_audit("Usuário", "mcp_call", f"{meta.get('serverId')}/{meta.get('toolName')}", "PERMITIDO" if res.get("ok") else "ERRO")
+        log_audit("Usuário", kind, f"{meta.get('serverId')}/{meta.get('toolName')}", "PERMITIDO" if res.get("ok") else "ERRO")
         return {"ok": bool(res.get("ok")), "item": item, "message": res.get("text") or res.get("error") or "Executado."}
     if kind == "email_reply":
         meta = item.get("meta", {})
@@ -4738,6 +4812,18 @@ def _execute_approval(item: dict) -> dict:
         item["status"], item["decided_at"] = "approved", now_iso()
         log_audit("Usuário", "email_send", f"Aprovou envio para {meta.get('to')}", "APROVADO")
         return {"ok": True, "item": item, "message": item["result"]}
+
+    if kind == "create_doc" and "text" in item.get("meta", {}):
+        text, path = item["meta"]["text"], item["meta"].get("path")
+        if path:
+            DOCS_DIR.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(text + "\n", encoding="utf-8")
+            saved = f"Documento salvo em {Path(path).name}"
+        else:
+            saved = _save_generated_doc(text).removeprefix("\n\n---\n")
+        item["status"], item["decided_at"], item["result"] = ("approved" if saved else "error"), now_iso(), saved or "Não consegui salvar o documento."
+        log_audit("Usuário", "files_write", item["title"], "APROVADO" if saved else "ERRO")
+        return {"ok": bool(saved), "item": item, "message": item["result"]}
 
     if kind == "create_doc":
         out_path, preview = _write_document(item.get("meta", {}).get("prompt", item["title"]))
@@ -4762,19 +4848,22 @@ def _execute_approval(item: dict) -> dict:
         log_audit("Usuário", "files_write", "Aprovou esvaziar a Lixeira", "APROVADO")
         return {"ok": True, "item": item, "message": item["result"]}
 
-    if kind == "os_action":
-        meta = item.get("meta", {})
-        res = execute_os_action(str(meta.get("act", "")), str(meta.get("arg", "")), source=str(meta.get("source", "Usuário")), bypass_ask=True)
-        blocked = res.get("kind") == "permission_denied"
-        item["status"], item["decided_at"], item["result"] = ("rejected" if blocked else "approved"), now_iso(), str(res.get("text", "Executado."))[:2000]
-        log_audit("Usuário", "os_action", f"Aprovou {meta.get('act', '')}: {str(meta.get('arg', ''))[:80]}", "BLOQUEADO" if blocked else "APROVADO")
-        return {"ok": not blocked, "item": item, "message": item["result"]}
-
     item["status"] = "pending"
     return {"ok": False, "error": "Tipo de aprovação desconhecido; nada foi executado."}
 
 
 # -------------------- Conversational Chat Handler --------------------
+
+def builtin_tool_hooks() -> dict:
+    return {
+        "mesh_online_peers": mesh_online_peers,
+        "run_python_bwrap": _run_python_in_bwrap,
+        "fetch_web_answer": fetch_web_answer,
+        "check_tool_policy": check_tool_policy,
+        "is_sensitive_path": _is_sensitive_path,
+        "docs_dir": DOCS_DIR,
+    }
+
 
 def _blocked_reply(tool_id: str, reason: str = "") -> dict:
     meta = next((t for t in TOOLS_CATALOG if t["id"] == tool_id), {"name": tool_id})
@@ -4850,6 +4939,9 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
         orch_steps = savia_orchestrator.pop_public_steps(conv["id"])
         if orch_steps and not resp.get("steps"):
             resp["steps"] = orch_steps
+        if resp.get("approval"):
+            with STATE_LOCK:
+                save_approvals([{**a, "chat_id": conv["id"]} if a["id"] == resp["approval"]["id"] else a for a in load_approvals()])
         st = "blocked" if resp.get("kind") in ("blocked", "permission_denied") else "done"
         with STATE_LOCK:
             fresh = load_chats()
@@ -4891,41 +4983,24 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
     elif engine in ("antigravity", "codex", "claude"):
         ext_engine = engine
     if ext_engine:
-        bmap = {"antigravity": ("agy", ["-p"]), "codex": ("codex", ["exec"]), "claude": ("claude", ["-p"])}
-        bname, bflags = bmap[ext_engine]
-        b = find_bin(bname)
-        if b:
-            proc = subprocess.run([b, *bflags, ext_prompt], env=wayland_env(), capture_output=True, text=True, timeout=180)
-            out = (proc.stdout + ("\n" + proc.stderr if proc.stderr.strip() else "")).strip()
-            return finish({"kind": "chat", "title": f"{ext_engine} ({bname})", "text": out or "(concluído)"})
+        bname = AI_CLIS[ext_engine][0]
+        if find_bin(bname):
+            return finish(execute_os_action("run_cli", f"{ext_engine} {ext_prompt}", source="Chat"))
         return finish({"kind": "chat", "title": f"{ext_engine} não instalado", "text": f"O CLI `{bname}` ainda não está instalado. Conecte em **Ajustes → Motores de IA & Mesh**.", "action": {"label": "Abrir Ajustes", "open_settings": "ai"}})
 
     # 3. Cotação ao vivo (Dólar, Euro, Bitcoin)
     if len(msg) <= 120 and any(w in low for w in ("dolar", "dólar", "euro", "bitcoin", "btc", "cotacao", "cotação", "cambio", "câmbio")):
-        if check_tool_policy("web_search") == "deny":
-            log_audit("Chat", "web_search", msg, "BLOQUEADO")
-            return finish(_blocked_reply("web_search"))
-        q = fetch_currency_quotes()
-        if q.get("ok"):
-            log_audit("Chat", "web_search", "Consulta de cotação ao vivo", "PERMITIDO")
-            usd = next((i for i in q["items"] if i["code"] == "USD"), q["items"][0])
-            focus = next((i for i in q["items"] if i["code"] == "EUR"), usd) if "euro" in low else (next((i for i in q["items"] if i["code"] == "BTC"), usd) if ("bitcoin" in low or "btc" in low) else usd)
-            sinal = "alta" if focus["pct"] > 0 else ("queda" if focus["pct"] < 0 else "estável")
-            return finish({
-                "kind": "quotes", "title": "Cotação ao vivo", "source": q["source"], "items": q["items"],
-                "text": f"O **{focus['name']}** hoje está em **R$ {focus['bid']:,.2f}** (variação de **{focus['pct']:+.2f}%**, em {sinal}).\n\nMáxima do dia: R$ {focus['high']:,.2f} · Mínima: R$ {focus['low']:,.2f}.",
-            })
+        code = "EUR" if "euro" in low else ("BTC" if ("bitcoin" in low or "btc" in low) else "USD")
+        res = execute_os_action("quotes", code, source="Chat")
+        if not res.get("failed"):
+            return finish(res)
 
     # 4. Clima ao vivo
     m_weather = re.search(r"(?:clima|tempo|temperatura|previs[aã]o)\s+(?:em|de|para|no|na)\s+([a-zA-ZÀ-ÿ\s-]{2,35})", low) if len(msg) <= 100 else None
     if m_weather or low in ("clima", "tempo hoje", "previsão do tempo", "previsao do tempo"):
-        if check_tool_policy("web_search") == "deny":
-            log_audit("Chat", "web_search", msg, "BLOQUEADO")
-            return finish(_blocked_reply("web_search"))
-        w = fetch_weather(m_weather.group(1).strip() if m_weather else "")
-        if w.get("ok"):
-            log_audit("Chat", "web_search", f"Consulta de clima ({w['city']})", "PERMITIDO")
-            return finish({"kind": "chat", "title": f"Clima em {w['city']}", "text": f"Agora em **{w['city']}**: **{w['temp_c']}°C** (sensação de {w['feels_c']}°C), {w['desc'] or 'condição atual'}.\nUmidade: {w['humidity']}% · Vento: {w['wind_kmh']} km/h."})
+        res = execute_os_action("weather", m_weather.group(1).strip() if m_weather else "", source="Chat")
+        if not res.get("failed"):
+            return finish(res)
 
     # 5. Agente de E-mail pelo chat
     if len(msg) <= 120 and any(w in low for w in ("email", "e-mail", "emails", "e-mails", "caixa de entrada")) and any(w in low for w in ("le ", "lê ", "ler ", "verifica", "checa", "resum", "mostra", "tem ", "agente", "testa", "novo", "responder")):
@@ -4934,10 +5009,12 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             return finish(_blocked_reply("email_read"))
         demo_mode = ("demo" in low or "test" in low or not cfg.get("email", {}).get("email"))
         res = run_agent("email-agent", demo=demo_mode, source="Chat")
+        if res.get("queued"):
+            return finish(res["queued"])
         if not res.get("ok"):
             return finish({"kind": "chat", "title": "Agente de E-mail", "text": res.get("error", "Erro."), "action": {"label": "Configurar E-mail nos Ajustes", "open_settings": "accounts"}})
         extra = "\n\n_Dica: para ler sua caixa real do Gmail/Outlook, conecte em **Ajustes → Contas de Internet**._" if res.get("demo") else ""
-        return finish({"kind": "agent_result", "title": "Agente de E-mail", "text": res["summary"] + extra, "drafted": res.get("drafted", 0)})
+        return finish({"kind": "agent_result", "title": "Agente de E-mail", "text": res["summary"] + extra, "drafted": res.get("drafted", 0), "external": True})
 
     # 6. Ações reais do Sistema Operacional (sites, pesquisas, leitura de site, pastas, apps, volume, dock, print, janelas, criar pasta, ler arquivo, criar agente)
     url_match = re.search(
@@ -4982,23 +5059,14 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
     if len(msg) <= 100 and re.search(r"\b(volume|som|áudio|audio|mudo|muta|mutar|silencia|silenciar|desmuta|desmutar)\b", low):
         app_match = next((k for k in ("chrome", "chromium", "youtube", "firefox", "spotify", "discord", "artcraft", "terminal", "vlc") if re.search(rf"\b{k}\b", low)), None)
         if app_match:
-            if check_tool_policy("desktop_apps") == "deny":
-                return finish(_blocked_reply("desktop_apps"))
             akey = _norm_app_key(app_match)
-            fname = APP_AUDIO_NAMES.get(akey, app_match.capitalize())
             if any(w in low for w in ("muta", "mudo", "silencia", "sem som")) and "desmuta" not in low and "tira" not in low:
-                r = set_stream_audio(app_key=akey, app_name=fname, muted=True)
-                log_audit("Chat", "audio_app", f"Silenciou {fname}", "PERMITIDO")
-                return finish({"kind": "action", "title": f"Áudio de {fname}", "text": f"**{fname}** foi silenciado (regra salva e aplicada a {r['applied_streams']} fluxo(s) ativo(s))."})
+                return finish(execute_os_action("app_audio", f"{akey} mute", source="Chat"))
             if any(w in low for w in ("desmuta", "tira do mudo", "ativa")):
-                r = set_stream_audio(app_key=akey, app_name=fname, muted=False)
-                log_audit("Chat", "audio_app", f"Reativou áudio de {fname}", "PERMITIDO")
-                return finish({"kind": "action", "title": f"Áudio de {fname}", "text": f"Áudio de **{fname}** reativado."})
+                return finish(execute_os_action("app_audio", f"{akey} unmute", source="Chat"))
             m_pct = re.search(r"(\d{1,3})\s*%?", low)
             vol = int(m_pct.group(1)) if m_pct else (35 if any(w in low for w in ("abaixa", "diminui", "baixa")) else 85)
-            r = set_stream_audio(app_key=akey, app_name=fname, volume=vol, muted=False)
-            log_audit("Chat", "audio_app", f"Volume de {fname} -> {vol}%", "PERMITIDO")
-            return finish({"kind": "action", "title": f"Áudio de {fname}", "text": f"Volume de **{fname}** ajustado para **{vol}%** (aplicado agora e salvo para próximas execuções)."})
+            return finish(execute_os_action("app_audio", f"{akey} {vol}", source="Chat"))
         if any(w in low for w in ("muta", "mudo", "silencia", "sem som")) and "desmuta" not in low and "tira" not in low:
             return finish(execute_os_action("set_volume", "mute", source="Chat"))
         if any(w in low for w in ("desmuta", "tira do mudo", "ativa o som", "reativa")):
@@ -5060,13 +5128,7 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             tokens = [t for t in re.findall(r"[a-z0-9]{3,}", low) if t not in ("arquivo", "resume", "resumo", "documentos", "downloads", "mostra", "abrir")]
             chosen = next((p for p in all_files if any(t in p.name.lower() for t in tokens)), all_files[0])
         if chosen:
-            txt = chosen.read_text(encoding="utf-8", errors="replace")[:3500]
-            log_audit("Chat", "files_read", f"Leu arquivo {chosen.name}", "PERMITIDO")
-            if get_ai_status(cfg, secrets)["ready"]:
-                ok, summ, lbl = call_llm([{"role": "user", "content": f"Resuma de forma clara em português o conteúdo do arquivo '{chosen.name}':\n\n{txt}"}], "Resuma arquivos do usuário de forma direta.", cfg, secrets)
-                if ok and summ:
-                    return finish({"kind": "doc", "title": f"Resumo de {chosen.name}", "text": summ, "preview": txt[:1200]})
-            return finish({"kind": "doc", "title": chosen.name, "text": f"Conteúdo de **{chosen.name}**:", "preview": txt[:1200]})
+            return finish(execute_os_action("read_file", str(chosen), source="Chat"))
 
     # 6l. Criar um novo Agente recorrente direto pelo Chat!
     m_ag = re.search(r"(?:cria|criar|crie|configura)\s+(?:um\s+)?agente\s+(?:para\s+|que\s+|de\s+)?(.+)", msg.strip(), re.I)
@@ -5168,10 +5230,7 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
 
     # 10. Listar arquivos (somente pedidos simples; prompts compostos/paralelos/MCP seguem para o Orquestrador ReAct)
     if len(msg) <= 75 and any(w in low for w in ("meus arquivos", "lista arquivos", "listar arquivos", "meus documentos")) and not re.search(r"\b(mesh|mcp|paralelo|n[oó]s|resum|analis|compar|leia|ferramenta)\b", low):
-        if check_tool_policy("files_read") == "deny":
-            return finish(_blocked_reply("files_read"))
-        log_audit("Chat", "files_read", "Listou ~/Documentos", "PERMITIDO")
-        return finish({"kind": "files", "title": "Seus Documentos", "text": "Aqui estão os arquivos mais recentes em **Documentos**:", "items": list_docs()})
+        return finish(execute_os_action("list_files", "~/Documentos", source="Chat"))
 
     # 11. Cálculo matemático rápido (0ms determinístico, localizado pelo LANG do OS)
     math_cand = re.sub(r"^(quanto\s+[eé]|calcula|calcule|what\s+is|compute)\s+", "", low)
@@ -5212,9 +5271,9 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             if r_kind == "open_url" and r_arg and "." in r_arg:
                 host_part = re.sub(r"^https?://(www\.)?", "", r_arg.lower()).split("/")[0]
                 if host_part and (host_part in low or host_part.split(".")[0] in low):
-                    return finish(execute_os_action("open_url", r_arg, source="JSON Router"))
+                    return finish(execute_os_action("open_url", r_arg, source="JSON Router", from_model=True))
             if r_kind == "open_app" and r_arg and has_os_cue:
-                return finish(execute_os_action("open_app", r_arg, source="JSON Router"))
+                return finish(execute_os_action("open_app", r_arg, source="JSON Router", from_model=True))
             if r_kind == "python_calc" and has_digits:
                 calc_res = run_verified_python_calc(msg, cfg, chat_id=conv["id"])
                 if calc_res:
@@ -5243,16 +5302,12 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             "call_frontier_if_active": call_frontier_if_active,
             "clean_output_deterministic": clean_output_deterministic,
             "get_os_locale": get_os_locale,
-            "mesh_online_peers": mesh_online_peers,
-            "run_python_bwrap": _run_python_in_bwrap,
-            "fetch_web_answer": fetch_web_answer,
+            **builtin_tool_hooks(),
             "savia_mcp": savia_mcp,
             "allowed_mcp_ids": mcp_server_ids,
-            "check_tool_policy": check_tool_policy,
-            "is_sensitive_path": _is_sensitive_path,
             "is_cancelled": is_run_cancelled,
             "queue_approval": add_mcp_approval,
-            "docs_dir": DOCS_DIR,
+            "queue_document_save": queue_document_save,
         }
         sys_prompt = ((OS_EXECUTIVE_PROMPT + "\n\n") if allow_exec_tags else "") + base_sys + mcp_prompt + web_ctx
         strategy_artifact = None
@@ -5266,7 +5321,7 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             ok, text, label = savia_orchestrator.run_parallel_multi_agent(msg, cfg, secrets, conv["id"], orch_hooks)
         elif orch_mode == "mcp_loop":
             mcp_sys = base_sys + savia_orchestrator.build_builtin_tools_prompt() + mcp_prompt + web_ctx
-            ok, text, label = savia_orchestrator.run_react_mcp_loop(conv["messages"], mcp_sys, cfg, secrets, conv["id"], orch_hooks)
+            ok, text, label = savia_orchestrator.run_react_mcp_loop(conv["messages"], mcp_sys, cfg, secrets, conv["id"], orch_hooks, external=bool(web_ctx))
         else:
             ok, text, label = call_llm(conv["messages"], sys_prompt, cfg, secrets, chat_id=conv["id"])
         if is_run_cancelled(conv["id"]):
@@ -5274,10 +5329,11 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
         if ok and text:
             m_act = re.search(r"\[\s*A[ÇC][ÃA]O\s*:\s*([a-z_]+)\s*\|\s*([^\]]+)\]", text, re.I) if allow_exec_tags else None
             if m_act:
-                act_res = execute_os_action(m_act.group(1), m_act.group(2), source=f"IA ({label})")
+                act_res = execute_os_action(m_act.group(1), m_act.group(2), source=f"IA ({label})", from_model=True)
                 rest = re.sub(r"\[\s*A[ÇC][ÃA]O\s*:[^\]]+\]", "", text, flags=re.I).strip()
-                if rest and act_res.get("kind") == "action":
+                if rest and act_res.get("kind") == "approval_needed":
                     act_res["text"] = f"{act_res['text']}\n\n{rest}"
+                    act_res["external"] = bool(web_ctx)
                 if act_res.get("title") and label and label not in act_res["title"]:
                     act_res["title"] = f"{act_res['title']} · {label}"
                 return finish(act_res)
@@ -5312,7 +5368,7 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             text = sanitize_output_dlp(msg, text)
             # 3b. Auto-salva documentos estruturados (contratos/relatorios/propostas) em ~/Documentos com links clicaveis
             if not strategy_artifact:
-                doc_footer = _auto_save_generated_doc(msg, text)
+                doc_footer = _auto_save_generated_doc(msg, text, conv["id"])
                 if doc_footer:
                     text = text.rstrip() + doc_footer
             if orch_mode in ("contract_draft", "contract_review"):
@@ -5328,7 +5384,7 @@ def handle_chat_message(msg: str, chat_id: str = "", engine: str = "", skip_user
             adv = localized_risk_advisory(t_risk, label)
             if adv and "Aviso técnico" not in text and "Aviso de Risco" not in text and "Technical Notice" not in text:
                 text = text.rstrip() + adv
-            res_payload = {"kind": "chat", "title": f"{label} · verificado" if web_ctx else label, "text": text}
+            res_payload = {"kind": "chat", "title": f"{label} · verificado" if web_ctx else label, "text": text, "external": bool(web_ctx)}
             if strategy_artifact:
                 res_payload["strategy_artifact"] = strategy_artifact
             return finish(res_payload)
@@ -5440,20 +5496,26 @@ If it is a normal conversation or knowledge question, reply directly WITHOUT any
 """.strip()
 
 
-def execute_os_action(action: str, arg: str, source: str = "Chat", bypass_ask: bool = False) -> dict:
-    """Executor central de ações reais do OS — sempre respeitando Privacidade e Segurança!"""
+# Shortcuts for what the user typed; the model is not offered these.
+USER_ONLY_ACTIONS = {"app_audio", "quotes", "weather", "read_file", "list_files", "run_cli"}
+
+
+def execute_os_action(action: str, arg: str, source: str = "Chat", bypass_ask: bool = False, from_model: bool = False) -> dict:
+    """Executor central de ações reais do OS — sempre respeitando Privacidade e Segurança!
+    Ação escrita pelo modelo nunca roda direto: o texto pode ter vindo de conteúdo externo."""
     act = action.strip().lower()
-    arg = arg.strip()
+    arg = arg.strip() or ("email-agent" if act == "run_agent" else "")
+
+    if from_model and act in USER_ONLY_ACTIONS:
+        return {"kind": "chat", "title": "AIOS", "text": f"Ação `{act}` não reconhecida.", "failed": True}
 
     def _gate(tool_id: str, title: str, detail: str):
         pol = check_tool_policy(tool_id)
         if pol == "deny":
             log_audit(source, tool_id, f"{act} {detail}", "BLOQUEADO")
             return _blocked_reply(tool_id)
-        if pol == "ask" and not bypass_ask:
-            ap = add_approval({"kind": "os_action", "title": title, "body": detail, "meta": {"act": act, "arg": arg, "source": source}})
-            log_audit(source, tool_id, f"{act} {detail} aguardando aprovação", "PENDENTE")
-            return {"kind": "approval_needed", "approval_id": ap["id"], "title": f"Aprovação necessária: {title}", "text": f"A ação **{title}** (`{detail}`) requer sua aprovação.", "approval": ap}
+        if (from_model or pol != "allow") and not bypass_ask:
+            return queue_os_action(title, act, detail, source)
         return None
 
     if act == "mcp":
@@ -5471,7 +5533,8 @@ def execute_os_action(action: str, arg: str, source: str = "Chat", bypass_ask: b
                 call_args = {}
         except Exception:
             call_args = {}
-        res = savia_mcp.call_tool(srv_id, tool_name, call_args)
+        # Only the model writes this action, so it never runs from here.
+        res = savia_mcp.call_tool(srv_id, tool_name, call_args, always_review=True)
         if res.get("needs_approval"):
             ap = add_mcp_approval(res)
             log_audit(source, "mcp_call", f"Revisão pendente: {srv_id}/{tool_name}", "PENDENTE")
@@ -5479,18 +5542,16 @@ def execute_os_action(action: str, arg: str, source: str = "Chat", bypass_ask: b
         if res.get("blocked"):
             log_audit(source, "mcp_call", f"Bloqueado ({srv_id}/{tool_name})", "BLOQUEADO")
             return {"kind": "blocked", "title": "MCP em Somente Leitura", "text": res.get("error", "Bloqueado pela política do conector.")}
-        if not res.get("ok"):
-            log_audit(source, "mcp_call", f"Erro {srv_id}/{tool_name}: {res.get('error', '')[:80]}", "ERRO")
-            return {"kind": "chat", "title": f"Erro MCP · {res.get('serverName', srv_id)}", "text": f"Falha ao executar `{tool_name}`: `{res.get('error')}`."}
-        log_audit(source, "mcp_call", f"Executou {srv_id}/{tool_name} ({res.get('ms', 0)}ms)", "PERMITIDO")
-        return {"kind": "action", "title": f"MCP · {res.get('serverName', srv_id)} · {tool_name}", "text": res.get("text") or "Concluído."}
+        log_audit(source, "mcp_call", f"Erro {srv_id}/{tool_name}: {res.get('error', '')[:80]}", "ERRO")
+        return {"kind": "chat", "title": f"Erro MCP · {res.get('serverName', srv_id)}", "text": f"Falha ao executar `{tool_name}`: `{res.get('error')}`."}
 
     if act == "open_url":
         blocked = _gate("desktop_apps", "Abrir URL no navegador", arg)
         if blocked:
             return blocked
         url = arg if re.match(r"^https?://", arg, re.I) else f"https://{arg}"
-        launch_desktop_app("browser", url)
+        if not launch_desktop_app("browser", url):
+            return {"kind": "chat", "title": "Site não aberto", "text": f"Não consegui abrir `{url}`.", "failed": True}
         log_audit(source, "desktop_apps", f"Abriu site {url}", "PERMITIDO")
         return {"kind": "action", "title": "Site aberto no Chrome", "text": f"Abri **{url}** no Chrome (Chromium).", "url": url}
 
@@ -5509,7 +5570,7 @@ def execute_os_action(action: str, arg: str, source: str = "Chat", bypass_ask: b
             return blocked
         res = fetch_website_text(arg)
         if not res.get("ok"):
-            return {"kind": "chat", "title": "Não consegui ler o site", "text": f"Tentei acessar **{arg}**, mas houve erro: `{res.get('error')}`."}
+            return {"kind": "chat", "title": "Não consegui ler o site", "text": f"Tentei acessar **{arg}**, mas houve erro: `{res.get('error')}`.", "failed": True}
         log_audit(source, "web_search", f"Leu conteúdo de {res['url']}", "PERMITIDO")
         cfg, secrets = load_config(), load_secrets()
         summary_text = res["text"][:650]
@@ -5522,7 +5583,7 @@ def execute_os_action(action: str, arg: str, source: str = "Chat", bypass_ask: b
             )
             if ok and llm_s:
                 summary_text = llm_s
-        return {"kind": "chat", "title": f"Resumo: {res['title']}", "text": f"{summary_text}\n\n_Fonte: {res['url']}_"}
+        return {"kind": "chat", "title": f"Resumo: {res['title']}", "text": f"{summary_text}\n\n_Fonte: {res['url']}_", "external": True}
 
     if act == "open_folder":
         blocked = _gate("desktop_apps", "Abrir pasta", arg or "documentos")
@@ -5543,15 +5604,15 @@ def execute_os_action(action: str, arg: str, source: str = "Chat", bypass_ask: b
         app_id = app_id.strip().lower()
         sub_clean = sub.strip()
         if app_id == "browser" and sub_clean and not _validate_browser_url(sub_clean):
-            return {"kind": "chat", "title": "URL inválida", "text": "Apenas URLs `http://` ou `https://` válidas são permitidas no navegador."}
+            return {"kind": "chat", "title": "URL inválida", "text": "Apenas URLs `http://` ou `https://` válidas são permitidas no navegador.", "failed": True}
         if app_id == "settings" and sub_clean and not re.fullmatch(r"[a-z0-9_-]{1,32}", sub_clean):
-            return {"kind": "chat", "title": "Aba inválida", "text": "Aba de ajustes inválida."}
+            return {"kind": "chat", "title": "Aba inválida", "text": "Aba de ajustes inválida.", "failed": True}
         if app_id == "files" and sub_clean and sub_clean.lower() not in ("documentos", "downloads", "home", "trash", "lixeira", "recent", "recentes"):
             if not _is_user_area(Path(sub_clean)):
-                return {"kind": "chat", "title": "Pasta bloqueada", "text": USER_AREA_ERROR}
+                return {"kind": "chat", "title": "Pasta bloqueada", "text": USER_AREA_ERROR, "failed": True}
         ok = launch_desktop_app(app_id, sub_clean)
         if not ok:
-            return {"kind": "chat", "title": "Aplicativo não encontrado", "text": f"Não encontrei o aplicativo `{arg}`."}
+            return {"kind": "chat", "title": "Aplicativo não encontrado", "text": f"Não encontrei o aplicativo `{arg}`.", "failed": True}
         log_audit(source, "desktop_apps", f"Abriu app {arg}", "PERMITIDO")
         names = {"browser": "Chrome (Chromium)", "terminal": "Terminal", "files": "Arquivos", "artcraft": "ArtCraft", "settings": "Ajustes do Sistema", "launcher": "Apps (Launchpad)"}
         return {"kind": "action", "title": "Aplicativo aberto", "text": f"Abri **{names.get(app_id, app_id)}** na área de trabalho."}
@@ -5624,7 +5685,7 @@ def execute_os_action(action: str, arg: str, source: str = "Chat", bypass_ask: b
         if res.returncode == 0:
             log_audit(source, "desktop_apps", f"Captura salva: {fname}", "PERMITIDO")
             return {"kind": "doc", "title": "Captura de tela salva", "text": f"Salvei a captura **{fname}** na sua pasta Documentos.", "path": str(out)}
-        return {"kind": "chat", "title": "Erro na captura", "text": f"Não consegui capturar a tela: {res.stderr.strip()}"}
+        return {"kind": "chat", "title": "Erro na captura", "text": f"Não consegui capturar a tela: {res.stderr.strip()}", "failed": True}
 
     if act == "window_action":
         blocked = _gate("desktop_apps", "Controlar janela", arg)
@@ -5649,12 +5710,99 @@ def execute_os_action(action: str, arg: str, source: str = "Chat", bypass_ask: b
             return {"kind": "action", "title": "Janela fechada", "text": f"Enviei comando para fechar **{aid}**."}
 
     if act == "run_agent":
-        res = run_agent(arg or "email-agent", demo=not load_config().get("email", {}).get("email"), source=source)
+        if from_model and not bypass_ask:
+            return queue_os_action("Rodar agente", act, arg, source)
+        res = run_agent(arg, demo=not load_config().get("email", {}).get("email"), source=source, bypass_ask=bypass_ask)
+        if res.get("queued"):
+            return res["queued"]
         if not res.get("ok"):
-            return {"kind": "chat", "title": "Agente", "text": res.get("error", "Erro ao rodar agente.")}
-        return {"kind": "agent_result", "title": res["agent"]["name"], "text": res["summary"], "drafted": res.get("drafted", 0)}
+            return {"kind": "chat", "title": "Agente", "text": res.get("error", "Erro ao rodar agente."), "failed": True}
+        return {"kind": "agent_result", "title": res["agent"]["name"], "text": res["summary"], "drafted": res.get("drafted", 0), "external": True, "failed": bool(res.get("failed"))}
 
-    return {"kind": "chat", "title": "AIOS", "text": f"Ação `{act}` não reconhecida."}
+    if act == "app_audio":
+        blocked = _gate("desktop_apps", "Ajustar o áudio de um programa", arg)
+        if blocked:
+            return blocked
+        akey, _, level = arg.partition(" ")
+        fname = APP_AUDIO_NAMES.get(akey, akey.capitalize())
+        if level == "mute":
+            r = set_stream_audio(app_key=akey, app_name=fname, muted=True)
+            text = f"**{fname}** foi silenciado (regra salva e aplicada a {r['applied_streams']} fluxo(s) ativo(s))."
+        elif level == "unmute":
+            set_stream_audio(app_key=akey, app_name=fname, muted=False)
+            text = f"Áudio de **{fname}** reativado."
+        else:
+            set_stream_audio(app_key=akey, app_name=fname, volume=int(level), muted=False)
+            text = f"Volume de **{fname}** ajustado para **{level}%** (aplicado agora e salvo para próximas execuções)."
+        log_audit(source, "audio_app", f"{fname}: {level}", "PERMITIDO")
+        return {"kind": "action", "title": f"Áudio de {fname}", "text": text}
+
+    if act == "quotes":
+        blocked = _gate("web_search", "Consultar cotações na web", arg)
+        if blocked:
+            return blocked
+        q = fetch_currency_quotes()
+        if not q.get("ok"):
+            return {"kind": "chat", "title": "Cotação ao vivo", "text": "Não consegui consultar as cotações agora.", "failed": True}
+        log_audit(source, "web_search", "Consulta de cotação ao vivo", "PERMITIDO")
+        usd = next((i for i in q["items"] if i["code"] == "USD"), q["items"][0])
+        focus = next((i for i in q["items"] if i["code"] == arg), usd)
+        sinal = "alta" if focus["pct"] > 0 else ("queda" if focus["pct"] < 0 else "estável")
+        return {
+            "kind": "quotes", "title": "Cotação ao vivo", "source": q["source"], "items": q["items"],
+            "text": f"O **{focus['name']}** hoje está em **R$ {focus['bid']:,.2f}** (variação de **{focus['pct']:+.2f}%**, em {sinal}).\n\nMáxima do dia: R$ {focus['high']:,.2f} · Mínima: R$ {focus['low']:,.2f}.",
+        }
+
+    if act == "weather":
+        blocked = _gate("web_search", "Consultar o clima na web", arg)
+        if blocked:
+            return blocked
+        w = fetch_weather(arg)
+        if not w.get("ok"):
+            return {"kind": "chat", "title": "Clima", "text": "Não consegui consultar o clima agora.", "failed": True}
+        log_audit(source, "web_search", f"Consulta de clima ({w['city']})", "PERMITIDO")
+        return {"kind": "chat", "title": f"Clima em {w['city']}", "text": f"Agora em **{w['city']}**: **{w['temp_c']}°C** (sensação de {w['feels_c']}°C), {w['desc'] or 'condição atual'}.\nUmidade: {w['humidity']}% · Vento: {w['wind_kmh']} km/h."}
+
+    if act == "read_file":
+        blocked = _gate("files_read", "Ler arquivo", arg)
+        if blocked:
+            return blocked
+        chosen = Path(arg)
+        try:
+            txt = chosen.read_text(encoding="utf-8", errors="replace")[:3500]
+        except OSError as exc:
+            return {"kind": "chat", "title": chosen.name, "text": f"Não consegui ler **{chosen.name}**: {exc.strerror}.", "failed": True}
+        log_audit(source, "files_read", f"Leu arquivo {chosen.name}", "PERMITIDO")
+        cfg, secrets = load_config(), load_secrets()
+        if get_ai_status(cfg, secrets)["ready"]:
+            ok, summ, _ = call_llm([{"role": "user", "content": f"Resuma de forma clara em português o conteúdo do arquivo '{chosen.name}':\n\n{txt}"}], "Resuma arquivos do usuário de forma direta.", cfg, secrets)
+            if ok and summ:
+                return {"kind": "doc", "title": f"Resumo de {chosen.name}", "text": summ, "preview": txt[:1200], "external": True}
+        return {"kind": "doc", "title": chosen.name, "text": f"Conteúdo de **{chosen.name}**:", "preview": txt[:1200], "external": True}
+
+    if act == "list_files":
+        blocked = _gate("files_read", "Listar arquivos", arg)
+        if blocked:
+            return blocked
+        log_audit(source, "files_read", "Listou ~/Documentos", "PERMITIDO")
+        return {"kind": "files", "title": "Seus Documentos", "text": "Aqui estão os arquivos mais recentes em **Documentos**:", "items": list_docs()}
+
+    if act == "run_cli":
+        blocked = _gate("ai_cli", "Rodar agente de IA externo", arg)
+        if blocked:
+            return blocked
+        engine, _, prompt = arg.partition(" ")
+        bname, flags = AI_CLIS[engine]
+        try:
+            proc = subprocess.run([find_bin(bname) or bname, *flags, prompt], env=wayland_env(), capture_output=True, text=True, timeout=180)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log_audit(source, "ai_cli", arg, "ERRO")
+            return {"kind": "chat", "title": f"{engine} ({bname})", "text": f"O CLI `{bname}` falhou: {type(exc).__name__}.", "failed": True}
+        log_audit(source, "ai_cli", arg, "PERMITIDO")
+        out = (proc.stdout + ("\n" + proc.stderr if proc.stderr.strip() else "")).strip()
+        return {"kind": "chat", "title": f"{engine} ({bname})", "text": out or "(concluído)", "external": True, "failed": proc.returncode != 0}
+
+    return {"kind": "chat", "title": "AIOS", "text": f"Ação `{act}` não reconhecida.", "failed": True}
 
 
 def _human_size(n: int) -> str:
@@ -7613,7 +7761,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/agents/run":
-            self._json(200, run_agent(str(data.get("id", "")).strip(), demo=bool(data.get("demo", False)), source="Agente"))
+            self._json(200, run_agent(str(data.get("id", "")).strip(), demo=bool(data.get("demo", False)), source="Agente", bypass_ask=True))
             return
 
         if path == "/api/approvals/decide":
