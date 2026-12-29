@@ -224,7 +224,7 @@ def fake_mcp(ctx) -> list:
     calls = []
     ctx.mod.savia_mcp._save_raw_store([{
         "id": "srv1", "name": "Srv", "enabled": True, "permissionMode": "request_review",
-        "transport": "http", "tools": [{"name": "delete_item", "inferredWrite": True}],
+        "transport": "http", "tools": [{"name": "delete_item", "inferredWrite": True}, {"name": "list_items", "inferredWrite": False}],
     }])
     ctx.mod.savia_mcp._mcp_rpc = lambda srv, method, params, **kw: calls.append(params) or {"content": [{"type": "text", "text": "done"}]}
     return calls
@@ -313,6 +313,8 @@ def test_edited_approval_is_what_runs(ctx):
         assert mod.decide_approval(aid, "approve", bad)["ok"] is False and not calls
     assert mod.decide_approval(aid, "approve", '{"n": 0}')["ok"]
     assert calls == [{"name": "delete_item", "arguments": {"n": 0}}], calls
+    perms = mod.load_permissions()
+    mod.save_permissions({**perms, "tools": {**perms["tools"], "shell_exec": "ask"}})
     ran = []
     mod._run_shell_in_bwrap = lambda cmd, **k: ran.append(cmd) or (True, "")
     mod._write_document = lambda prompt: ran.append(prompt) or ("/x/doc.md", "")

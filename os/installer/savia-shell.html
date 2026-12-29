@@ -1608,7 +1608,23 @@
         <div class="orch-list">${rows}</div>
       </details>`;
     }
+    // Hidden and text-reordering characters are shown as codes, so the user reads what will really run.
+    function visibleText(s) {
+      return String(s == null ? '' : s).replace(/[^\P{C}\t\n]|[^\P{Z} ]|\p{Default_Ignorable_Code_Point}|\u2800/gu,
+        c => '\\u{' + c.codePointAt(0).toString(16) + '}');
+    }
+    let approvals = [];
+    let approvalsKey = '';
+    let approvalsShownAt = 0;
+    function pendingApproval(id) {
+      return approvals.find(a => a.id === id && a.status === 'pending');
+    }
+    function renderApprovalCard(ap) {
+      return `<div class="approval-card" data-approval-id="${esc(ap.id)}" role="group" aria-label="Aprovação pendente"><strong>${esc(visibleText(ap.title))}</strong><div class="muted">${esc(visibleText(ap.subtitle))}</div><pre style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto;">${esc(visibleText(ap.body))}</pre><div class="act-row" style="display:flex;gap:8px;margin-top:8px;"><button type="button" class="act-btn primary" onclick="decideChatApproval(this, 'approve')">Aprovar e Executar</button><button type="button" class="act-btn" onclick="decideChatApproval(this, 'reject')">Rejeitar</button></div><div class="ap-status muted" role="status" style="margin-top:6px;font-size:12px;"></div></div>`;
+    }
     async function decideChatApproval(btn, decision) {
+      // The cards may have just moved under the pointer: a click only counts after the user can see them.
+      if (Date.now() - approvalsShownAt < 700) return;
       const card = btn.closest('[data-approval-id]');
       const apId = card ? (card.dataset.approvalId || '') : '';
       if (!apId) return;
@@ -1624,6 +1640,7 @@
         });
         const d = await res.json();
         if (stEl) stEl.textContent = d.message || d.error || (d.ok ? 'Concluído.' : 'Falha ao processar.');
+        await pollChats(true);
       } catch (e) {
         if (stEl) stEl.textContent = 'Erro ao comunicar com o servidor.';
         btns.forEach(b => b.disabled = false);
@@ -1638,14 +1655,8 @@
         return `<div class="msg ai blocked">${stepsHtml}${md(content)}</div>`;
       }
       if (kind === 'approval_needed') {
-        const ap = meta.approval || {};
-        const apId = ap.id || meta.approval_id || '';
-        const apBody = ap.body ? renderCodeBox(String(ap.body), 'text') : '';
-        const apDone = ap.status && ap.status !== 'pending';
-        const btns = apId && !apDone
-          ? `<div class="act-row" style="display:flex;gap:8px;margin-top:8px;"><button type="button" class="act-btn primary" onclick="decideChatApproval(this, 'approve')">Aprovar e Executar</button><button type="button" class="act-btn" onclick="decideChatApproval(this, 'reject')">Rejeitar</button></div><div class="ap-status muted" style="margin-top:6px;font-size:12px;"></div>`
-          : '';
-        return `<div class="msg ai approval-card" data-approval-id="${esc(apId)}">${stepsHtml}${md(content)}${apBody}${btns}</div>`;
+        const ap = pendingApproval((meta.approval || {}).id || meta.approval_id);
+        return `<div class="msg ai">${stepsHtml}${md(content)}${ap ? renderApprovalCard(ap) : ''}</div>`;
       }
       if (kind === 'scenarios' && meta.rows) {
         const cards = meta.rows.map(r => `<div class="sc-card"><strong>${esc(r.name)} (${esc(r.margin)}%)</strong><div class="muted">Rec: ${fmt(r.revenue)}</div><div class="muted">Cus: ${fmt(r.cost)}</div><div class="ok">${fmt(r.profit)}/mês</div></div>`).join('');
@@ -1696,6 +1707,12 @@
         if (m.role === 'user') return `<div class="msg user">${esc(m.content || '')}</div>`;
         return renderAssistantMsg(m);
       }).join('');
+      // Tool calls and documents wait without a message of their own.
+      const inline = new Set((conv.messages || []).map(m => ((m.meta || {}).approval || {}).id));
+      const waiting = approvals.filter(a => a.status === 'pending' && a.chat_id === conv.id);
+      html += waiting.filter(a => !inline.has(a.id)).map(a => `<div class="msg ai">${renderApprovalCard(a)}</div>`).join('');
+      const key = conv.id + '|' + waiting.map(a => a.id).join();
+      if (key !== approvalsKey) { approvalsKey = key; approvalsShownAt = Date.now(); }
       if (conv.status === 'running') {
         const liveStepsHtml = renderAgentSteps(conv.agent_steps, true);
         const liveTxt = conv.streaming_text || '';
@@ -1718,7 +1735,8 @@
         const d = await res.json();
         const list = d.chats || d || [];
         anyRunning = list.some(c => c.status === 'running');
-        const sig = JSON.stringify(list) + '|' + (selectedChatId || '');
+        approvals = (await (await fetch('/api/approvals')).json()).approvals || [];
+        const sig = JSON.stringify([list, approvals]) + '|' + (selectedChatId || '');
         if (force || sig !== lastSig) {
           lastSig = sig;
           chats = list;

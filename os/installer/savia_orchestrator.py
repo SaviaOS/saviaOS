@@ -270,17 +270,38 @@ def detect_parallel_builtin_tools(user_msg: str) -> list[tuple[str, dict[str, An
     return batch
 
 
-def _execute_builtin_tool(tool_name: str, args: dict[str, Any], host_hooks: dict[str, Callable]) -> dict[str, Any]:
+_BUILTIN_TOOL_POLICY = {"list_documents": "files_read", "read_document": "files_read", "python_bwrap": "shell_exec", "web_search": "web_search"}
+
+
+def _needs_approval(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "ok": False, "needs_approval": True, "builtin": True, "serverId": "savia-core", "serverName": "savia-core",
+        "toolName": tool, "arguments": args, "error": f"Confirmação necessária para executar '{tool}'.",
+    }
+
+
+def _has_external_content(messages: list[dict[str, Any]]) -> bool:
+    """Conteúdo de fora (web, arquivo, MCP, outro agente) já entrou na conversa e pode ditar a próxima ação."""
+    metas = [m.get("meta") or {} for m in messages]
+    return any(meta.get("external") or any(s.get("role") in ("MCP", "Tool") for s in meta.get("steps") or []) for meta in metas)
+
+
+def _execute_builtin_tool(
+    tool_name: str, args: dict[str, Any], host_hooks: dict[str, Callable], external: bool = False, bypass_ask: bool = False,
+) -> dict[str, Any]:
     t0 = time.monotonic()
     docs_dir: Path = host_hooks["docs_dir"]
-    policy_fn = host_hooks.get("check_tool_policy")
     sens_fn = host_hooks.get("is_sensitive_path")
     short = tool_name.split("/", 1)[-1]
+    if f"savia-core/{short}" not in {t["name"] for t in BUILTIN_TOOLS}:
+        return {"ok": False, "error": f"Ferramenta nativa desconhecida: {tool_name}"}
+    # An unknown id answers "ask", or "deny" when the master switch is off.
+    pol = host_hooks["check_tool_policy"](_BUILTIN_TOOL_POLICY.get(short, ""))
+    if pol == "deny":
+        return {"ok": False, "error": f"A ferramenta '{short}' está bloqueada em Privacidade e Segurança."}
+    if not bypass_ask and (external or (pol != "allow" and short in _BUILTIN_TOOL_POLICY)):
+        return _needs_approval(short, args)
     try:
-        if short in ("list_documents", "read_document") and callable(policy_fn) and policy_fn("files_read") == "deny":
-            return {"ok": False, "error": "Leitura de arquivos bloqueada nas configurações de Privacidade."}
-        if short == "python_bwrap" and callable(policy_fn) and policy_fn("shell_exec") == "deny":
-            return {"ok": False, "error": "Execução em sandbox bloqueada nas configurações de Privacidade."}
         if short == "list_documents":
             docs_dir.mkdir(parents=True, exist_ok=True)
             files = sorted(docs_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -344,7 +365,7 @@ def _execute_builtin_tool(tool_name: str, args: dict[str, Any], host_hooks: dict
                 return {"ok": True, "text": f"{wans.get('title', '')} ({wans.get('source', '')}):\n{wans.get('text', '')[:1800]}", "ms": int((time.monotonic() - t0) * 1000)}
             return {"ok": False, "error": "Sem resultado web para a busca."}
 
-        return {"ok": False, "error": f"Ferramenta nativa desconhecida: {tool_name}"}
+        return {"ok": False, "error": f"Ferramenta nativa não implementada: {tool_name}"}
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:240]}
 
@@ -357,6 +378,18 @@ _TOOL_TAG_RE = re.compile(
 )
 
 
+def _queue_pending(
+    results: list[tuple[str, dict[str, Any]]], host_hooks: dict[str, Callable], chat_id: str, label: str,
+) -> tuple[bool, str, str] | None:
+    pending = [r for _, r in results if r.get("needs_approval")]
+    if not pending:
+        return None
+    for r in pending:
+        host_hooks["queue_approval"]({**r, "chatId": chat_id})
+    names = ", ".join(f"**{r['serverName']}/{r['toolName']}**" for r in pending)
+    return True, f"Aguardando sua aprovação: {names}.", f"{label} · aprovação pendente".lstrip(" ·")
+
+
 def run_react_mcp_loop(
     messages: list[dict[str, Any]],
     sys_prompt: str,
@@ -365,12 +398,14 @@ def run_react_mcp_loop(
     chat_id: str,
     host_hooks: dict[str, Callable],
     max_rounds: int = 3,
+    external: bool = False,
 ) -> tuple[bool, str, str]:
     """Executa loop ReAct estilo Antigravity com pré-despacho paralelo determinístico para ferramentas
     nativas somente-leitura + multi-turno ReAct paralelo para conectores MCP externos."""
     convo = list(messages[-10:])
     final_label = ""
     savia_mcp = host_hooks["savia_mcp"]
+    external = external or _has_external_content(convo)
     last_user = next((m.get("content", "") for m in reversed(convo) if m.get("role") == "user"), "")
 
     # Fast parallel pre-dispatch quando o pedido cita 1+ ferramentas nativas claras (sem esperar 60s de 1º turno!)
@@ -397,6 +432,10 @@ def run_react_mcp_loop(
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(pre_tools))) as pool:
             for f in [pool.submit(_exec_pre, it) for it in pre_tools]:
                 pre_results.append(f.result())
+        queued = _queue_pending(pre_results, host_hooks, chat_id, final_label)
+        if queued:
+            return queued
+        external = True
 
         obs = []
         for tname, r in pre_results:
@@ -455,12 +494,9 @@ def run_react_mcp_loop(
                 if kind == "mcp" and "/" in target:
                     srv_id, t_name = target.split("/", 1)
                     allowed_ids = host_hooks.get("allowed_mcp_ids")
-                    try:
-                        res = savia_mcp.call_tool(srv_id.strip(), t_name.strip(), args, allowed_server_ids=allowed_ids)
-                    except TypeError:
-                        res = savia_mcp.call_tool(srv_id.strip(), t_name.strip(), args)
+                    res = savia_mcp.call_tool(srv_id.strip(), t_name.strip(), args, allowed_server_ids=allowed_ids, always_review=external)
                 else:
-                    res = _execute_builtin_tool(target, args, host_hooks)
+                    res = _execute_builtin_tool(target, args, host_hooks, external=external)
                 return target, res
             finally:
                 ok_t = bool(res.get("ok"))
@@ -476,16 +512,10 @@ def run_react_mcp_loop(
             for f in [pool.submit(_exec_one, m) for m in calls]:
                 results.append(f.result())
 
-        pending_approval = [r for _, r in results if r.get("needs_approval")]
-        if pending_approval:
-            for pa in pending_approval:
-                host_hooks["queue_approval"](pa)
-            names = ", ".join(f"**{pa.get('toolName')}**" for pa in pending_approval)
-            return (
-                True,
-                f"Ação(ões) de escrita ({names}) enviada(s) para a fila de **Aprovações** (modo Pedir Revisão).",
-                f"{final_label} · MCP review",
-            )
+        queued = _queue_pending(results, host_hooks, chat_id, final_label)
+        if queued:
+            return queued
+        external = True
 
         obs_blocks = []
         for target, r in results:
@@ -1182,7 +1212,7 @@ def run_project_strategy_pipeline(
     1) Escopo + arquivo .md em ~/Documentos/
     2) Estrategista gera plano completo com etapas em checklist Markdown
     3) Auditor Técnico revisa gargalos, segurança e critérios de pronto e atualiza o mesmo .md
-    Respeita cancelamento cooperativo em cada etapa."""
+    Respeita cancelamento cooperativo em cada etapa e a política files_write ao salvar."""
     with _TRACE_LOCK:
         _ORCH_STATS["runs_total"] += 1
 
@@ -1192,7 +1222,10 @@ def run_project_strategy_pipeline(
     lang_code = str(loc.get("lang_code") or "pt-BR").lower()
 
     st_scope = start_step(chat_id, role="Escopo", title="Estruturando artefato de estratégia .md do projeto", engine="deterministic")
-    docs_dir.mkdir(parents=True, exist_ok=True)
+    write_pol = host_hooks["check_tool_policy"]("files_write")
+    can_write = write_pol == "allow"
+    if can_write:
+        docs_dir.mkdir(parents=True, exist_ok=True)
     slug = _slugify_strategy(user_msg)
     ts_tag = time.strftime("%Y%m%d-%H%M")
     filename = f"estrategia-{slug}-{ts_tag}.md"
@@ -1261,8 +1294,6 @@ def run_project_strategy_pipeline(
         return False, plan_md or "Falha ao gerar estratégia.", lbl_p, None
 
     plan_md = host_hooks["clean_output_deterministic"](plan_md).strip()
-    policy_fn = host_hooks.get("check_tool_policy")
-    can_write = not (callable(policy_fn) and policy_fn("files_write") == "deny")
     if can_write:
         try:
             out_path.write_text(plan_md + "\n", encoding="utf-8")
@@ -1310,12 +1341,17 @@ def run_project_strategy_pipeline(
             else:
                 finish_step(chat_id, st_aud, status="done", detail="Plano validado", engine=lbl_a)
         else:
-            finish_step(chat_id, st_aud, status="done", detail=f"{len(steps_parsed)} etapas prontas em ~/Documentos/{filename}")
+            finish_step(chat_id, st_aud, status="done", detail=f"{len(steps_parsed)} etapas prontas")
 
+    label = f"{lbl_p} · estratégia .md ({len(steps_parsed)} etapas)"
+    if write_pol == "deny":
+        return True, final_md, label, None
+    if not can_write and not is_cancelled(chat_id):
+        final_md += host_hooks["queue_document_save"](user_msg, final_md, chat_id, str(out_path))
     artifact = {
         "filename": filename,
         "path": str(out_path),
         "steps": steps_parsed,
         "total_steps": len(steps_parsed),
     }
-    return True, final_md, f"{lbl_p} · estratégia .md ({len(steps_parsed)} etapas)", artifact
+    return True, final_md, label, artifact

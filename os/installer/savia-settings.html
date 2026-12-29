@@ -1290,6 +1290,11 @@
       await fetch('/api/settings/mesh', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ reset_pin: key }) });
       await load();
     }
+    // Hidden and text-reordering characters are shown as codes, so the user reads what will really run.
+    function visibleText(s) {
+      return String(s == null ? '' : s).replace(/[^\P{C}\t\n]|[^\P{Z} ]|\p{Default_Ignorable_Code_Point}|\u2800/gu,
+        c => '\\u{' + c.codePointAt(0).toString(16) + '}');
+    }
     async function decideSettingsApproval(id, decision) {
       await fetch('/api/approvals/decide', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ id, decision }) });
       await load();
@@ -1639,9 +1644,9 @@
           ? pending.map(a => `
             <div class="row div-row" style="align-items:flex-start;gap:12px;">
               <div style="flex:1;min-width:0;">
-                <strong>${esc(a.title || a.kind || 'Ação pendente')}</strong>
-                <div class="muted">${esc(a.subtitle || a.kind || '')}</div>
-                ${a.body ? `<pre style="margin-top:6px;max-height:140px;overflow:auto;">${esc(String(a.body).slice(0, 800))}</pre>` : ''}
+                <strong>${esc(visibleText(a.title || a.kind || 'Ação pendente'))}</strong>
+                <div class="muted">${esc(visibleText(a.subtitle || a.kind || ''))}</div>
+                ${a.body ? `<pre style="margin-top:6px;max-height:140px;overflow:auto;">${esc(visibleText(a.body))}</pre>` : ''}
               </div>
               <div style="display:flex;gap:6px;flex-shrink:0;">
                 <button class="btn primary" data-id="${esc(a.id)}" onclick="decideSettingsApproval(this.dataset.id, 'approve')">Aprovar</button>
