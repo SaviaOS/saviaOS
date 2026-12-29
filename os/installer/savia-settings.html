@@ -1306,7 +1306,8 @@
     async function saveMeshToken() {
       const el = document.getElementById('cluster-token');
       const token = (el ? el.value : '').trim();
-      await fetch('/api/settings/mesh', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ cluster_token: token }) });
+      const res = await fetch('/api/settings/mesh', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ cluster_token: token }) });
+      if (!res.ok) { alert((await res.json().catch(() => ({}))).error || 'Falha ao salvar o token'); return; }
       if (el) el.value = '';
       await load();
     }
