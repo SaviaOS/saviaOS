@@ -23,6 +23,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Exigir chave de assinatura da release
+        env:
+          ED25519_KEY_PEM: ${{ secrets.SAVIAOS_RELEASE_ED25519_KEY }}
+        run: |
+          : "${ED25519_KEY_PEM:?secret SAVIAOS_RELEASE_ED25519_KEY ausente: os clientes recusam releases sem assinatura}"
       - name: Testes Rust (saviaos)
         run: cargo test
       - name: Validar scripts Python, Shell, JSON e XML
@@ -44,8 +49,12 @@ jobs:
             os/installer/savia-update
           bash -n os/bootstrap.sh os/installer/build-iso.sh os/installer/install-savia.sh os/installer/savia-app-install os/docker/entrypoint-node.sh os/utm/build-utm.sh scripts/release.sh scripts/start-gpu-mesh-worker.sh
           sh -n os/installer/labwc/autostart
-      - name: Suíte de segurança P2P / Desktop fora de VPS
-        run: python3 scripts/test-p2p-desktop-security.py
+      - name: Testes Python (scripts/test-*.py)
+        run: |
+          for t in scripts/test-*.py; do
+            echo "==> $t"
+            python3 "$t"
+          done
 
   build-ota:
     name: Empacotar OTA (${{ matrix.arch }})
@@ -168,7 +177,8 @@ jobs:
   publish-release:
     name: Publicar Release oficial no GitHub
     needs: [build-ota, build-iso]
-    if: always() && needs.build-ota.result == 'success'
+    # skipped: disparo manual com build_isos=false
+    if: ${{ !cancelled() && needs.build-ota.result == 'success' && (needs.build-iso.result == 'success' || needs.build-iso.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -177,19 +187,17 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Gerar SHA256SUMS.txt (e assinar com Ed25519 se chave configurada)
+      - name: Gerar SHA256SUMS.txt e assinar com Ed25519
         env:
           ED25519_KEY_PEM: ${{ secrets.SAVIAOS_RELEASE_ED25519_KEY }}
         run: |
           cd release-assets
           sha256sum * > SHA256SUMS.txt
-          if [[ -n "${ED25519_KEY_PEM:-}" ]]; then
-            printf '%s\n' "$ED25519_KEY_PEM" > /tmp/savia-release-ed25519.pem
-            chmod 600 /tmp/savia-release-ed25519.pem
-            openssl pkeyutl -sign -inkey /tmp/savia-release-ed25519.pem -rawin -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
-            rm -f /tmp/savia-release-ed25519.pem
-            echo "==> SHA256SUMS.txt.sig (Ed25519) gerado com sucesso."
-          fi
+          printf '%s\n' "$ED25519_KEY_PEM" > /tmp/savia-release-ed25519.pem
+          chmod 600 /tmp/savia-release-ed25519.pem
+          openssl pkeyutl -sign -inkey /tmp/savia-release-ed25519.pem -rawin -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+          rm -f /tmp/savia-release-ed25519.pem
+          openssl pkeyutl -verify -pubin -inkey ../os/keys/saviaos-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
           cat SHA256SUMS.txt
 
       - name: Criar/atualizar Release com notas automáticas

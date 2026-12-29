@@ -69,16 +69,17 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
    sudo dd if=saviaos-vX.Y.Z-intel-x86_64.iso of=/dev/sdX bs=4M status=progress oflag=sync
    ```
 2. Arranca desde la memoria USB (UEFI o Legacy BIOS; si es necesario, desactiva *Secure Boot* en el BIOS).
-3. En el menú GRUB, selecciona **`Instalar SaviaOS X.Y.Z (PC / Notebook - Escolher Disco e Wi-Fi)`**:
+3. En el menú GRUB (UEFI), selecciona **`Instalar SaviaOS X.Y.Z (PC / Notebook - Escolher Disco e Wi-Fi)`**:
    - Permite elegir red **Wi-Fi/Ethernet**, crear tu **usuario/contraseña** y elegir el **disco/partición** con seguridad (no borra discos sin confirmación).
    - Si la pantalla parpadea o queda en negro en alguna GPU antigua o NVIDIA, usa **`Modo Seguro Video nomodeset`**.
+   - **Legacy BIOS** no muestra menú: el instalador para PC anterior arranca solo tras unos segundos. Para los otros modos, mantén pulsado `Shift` al arrancar y escribe `savia-safe` (nomodeset) o `savia-auto` (automático, borra el disco) en el prompt `boot:`.
 4. Al finalizar y reiniciar, el equipo entra directo al escritorio Wayland de **Savia**.
 
 > **Requisito durante la instalación:** conexión a internet (Wi-Fi o cable), ya que el instalador descarga paquetes actualizados de Debian 13 + firmware `non-free-firmware` (microcode Intel/AMD, `iwlwifi`, audio SOF, Vulkan/VA-API) + el entorno Wayland.
 
 ### En VM (UTM en Mac Apple Silicon, VirtualBox, QEMU)
 - Selecciona `saviaos-vX.Y.Z-arm64.iso` (Mac Apple Silicon) o `saviaos-vX.Y.Z-intel-x86_64.iso` (x86_64).
-- En GRUB puedes usar **`Instalar SaviaOS X.Y.Z (Automatico - VM / Disco Dedicado)`** para pruebas en VM local (`ssh-server` desactivado y contraseña inicial expirada en el primer acceso mediante `chage -d 0`). Para PCs reales, usa siempre el modo interactivo predeterminado (`preseed-pc.cfg`).
+- En GRUB puedes usar **`Instalar SaviaOS X.Y.Z (Automatico - VM / Disco Dedicado)`** para pruebas en VM local (cuenta `savia` / contraseña `savia`; el escritorio pide cambiarla en el primer acceso; `openssh-server` se instala pero queda desactivado, y sin acceso por contraseña). Para PCs reales, usa siempre el modo interactivo predeterminado (`preseed-pc.cfg`).
 
 ---
 
@@ -93,7 +94,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ## Compilar tus propias ISOs desde el código fuente
 
-Requiere Docker (funciona en macOS Apple Silicon y Linux):
+En macOS requiere Docker. En Linux se ejecuta de forma nativa, sin Docker, en Debian/Ubuntu (ejecútalo como root si falta `xorriso`, `cpio` o `cargo`, para que los instale con `apt`):
 
 ```bash
 # Genera saviaos-vX.Y.Z-intel-x86_64.iso y saviaos-vX.Y.Z-arm64.iso + SHA256SUMS.txt
@@ -108,7 +109,7 @@ Para levantar solo un **nodo Mesh en Docker** en un VPS:
 
 ```bash
 cd os/docker
-cp .env.example .env 2>/dev/null || echo "SAVIAOS_CLUSTER_TOKEN=$(openssl rand -hex 24)" > .env
+[ -f .env ] || (umask 077; echo "SAVIAOS_CLUSTER_TOKEN=$(openssl rand -hex 24)" > .env)
 docker compose up -d --build
 ```
 

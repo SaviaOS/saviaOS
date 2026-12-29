@@ -76,9 +76,12 @@ install -m 0755 /work/os/installer/savia-topbar "${MNT}/usr/local/bin/savia-topb
 install -m 0755 /work/os/installer/savia-dock "${MNT}/usr/local/bin/savia-dock"
 install -m 0755 /work/os/installer/savia-theme "${MNT}/usr/local/bin/savia-theme"
 install -m 0755 /work/os/installer/savia-launchpad "${MNT}/usr/local/bin/savia-launchpad"
-mkdir -p "${MNT}/usr/local/share/saviaos/icons/menu" "${MNT}/usr/local/share/saviaos/catalog" "${MNT}/etc/systemd/network" "${MNT}/etc/ssh/sshd_config.d"
+install -m 0755 /work/os/installer/savia-notifyd "${MNT}/usr/local/bin/savia-notifyd"
+install -m 0755 /work/os/installer/savia-app-install "${MNT}/usr/local/bin/savia-app-install"
+mkdir -p "${MNT}/usr/local/share/saviaos/icons/menu" "${MNT}/usr/local/share/saviaos/icons/mcp" "${MNT}/usr/local/share/saviaos/catalog" "${MNT}/etc/systemd/network" "${MNT}/etc/ssh/sshd_config.d"
 cp /work/os/installer/icons/*.svg "${MNT}/usr/local/share/saviaos/icons/"
 cp /work/os/installer/icons/menu/*.svg "${MNT}/usr/local/share/saviaos/icons/menu/"
+cp /work/os/installer/icons/mcp/*.svg "${MNT}/usr/local/share/saviaos/icons/mcp/"
 mkdir -p "${MNT}/usr/share/pixmaps" "${MNT}/usr/share/icons/hicolor/scalable/apps"
 cp /work/os/installer/icons/savia.svg "${MNT}/usr/share/pixmaps/savia.svg"
 cp /work/os/installer/icons/savia.svg "${MNT}/usr/share/icons/hicolor/scalable/apps/savia.svg"
@@ -87,9 +90,13 @@ cp /work/os/installer/savia-shell.html "${MNT}/usr/local/share/saviaos/index.htm
 cp /work/os/installer/savia-settings.html "${MNT}/usr/local/share/saviaos/settings.html"
 cp /work/os/installer/savia-files.html "${MNT}/usr/local/share/saviaos/files.html"
 cp /work/os/installer/savia-docs.html "${MNT}/usr/local/share/saviaos/docs.html"
+cp /work/os/installer/savia-tasks.html "${MNT}/usr/local/share/saviaos/tasks.html"
+cp /work/os/installer/savia-inbox.html "${MNT}/usr/local/share/saviaos/inbox.html"
+cp /work/os/installer/savia-store.html "${MNT}/usr/local/share/saviaos/store.html"
 cp /work/os/installer/desktop/*.desktop "${MNT}/usr/share/applications/" 2>/dev/null || true
 cp /work/os/installer/models-catalog.json "${MNT}/usr/local/share/saviaos/models-catalog.json"
 install -m 0755 /work/os/installer/savia-ui-server.py "${MNT}/usr/local/share/saviaos/savia-ui-server.py"
+install -m 0644 /work/os/installer/savia_*.py "${MNT}/usr/local/share/saviaos/"
 cp /work/os/installer/wallpapers/wallpaper-dark.png "${MNT}/usr/local/share/saviaos/wallpaper-dark.png"
 cp /work/os/installer/wallpapers/wallpaper-light.png "${MNT}/usr/local/share/saviaos/wallpaper-light.png"
 cp /work/os/installer/wallpapers/wallpaper-dark.png "${MNT}/usr/local/share/saviaos/wallpaper.png"
@@ -170,7 +177,7 @@ apt-get install -y -qq /tmp/artcraft.deb
 rm -f /tmp/artcraft.deb
 [ -f /usr/local/share/saviaos/icons/artcraft.svg ] || cp /usr/share/icons/hicolor/scalable/apps/ai.storyteller.artcraft-launcher.svg /usr/local/share/saviaos/icons/artcraft.svg 2>/dev/null || true
 
-id -u saviaos >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo,video,input,render,audio saviaos
+id -u saviaos >/dev/null 2>&1 || useradd -m -d /home/savia -s /bin/bash -G sudo,video,input,render,audio saviaos
 usermod -aG _seatd saviaos 2>/dev/null || true
 echo saviaos:saviaos | chpasswd
 echo \"saviaos ALL=(ALL) NOPASSWD:ALL\" > /etc/sudoers.d/saviaos
@@ -286,8 +293,8 @@ if [[ -f "$UTM_EFI_VARS" ]]; then
   cp "$UTM_EFI_VARS" "${DATA_DIR}/efi_vars.fd"
   chmod 0644 "${DATA_DIR}/efi_vars.fd"
 fi
-if [[ -f "${ROOT}/os/installer/icons/savia-icon.png" ]]; then
-  cp "${ROOT}/os/installer/icons/savia-icon.png" "${DATA_DIR}/savia-icon.png"
+if [[ -f "${REPO_DIR}/os/installer/icons/savia-icon.png" ]]; then
+  cp "${REPO_DIR}/os/installer/icons/savia-icon.png" "${DATA_DIR}/savia-icon.png"
   chmod 0644 "${DATA_DIR}/savia-icon.png"
 fi
 VM_UUID="$(uuidgen)"

@@ -109,6 +109,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def signature_required() -> bool:
+    return os.environ.get("SAVIAOS_ALLOW_UNSIGNED_OTA") != "1"
+
+
 def check_release() -> dict:
     cur = current_version()
     arch = arch_slug()
@@ -157,7 +161,7 @@ def check_release() -> dict:
         "arch": arch,
         "update_available": available,
         "auto_update": prefs["auto_update"],
-        "ed25519_enforced": RELEASE_PUBKEY_PATH.is_file() or os.environ.get("SAVIAOS_REQUIRE_ED25519") == "1",
+        "ed25519_enforced": signature_required(),
         "release_url": rel.get("html_url") or f"https://github.com/{REPO}/releases",
         "release_name": rel.get("name") or tag,
         "published_at": rel.get("published_at") or "",
@@ -198,11 +202,11 @@ def backup_current(cur_ver: str) -> Path:
     return bdir
 
 
-def save_prefs(auto_update: bool, channel: str = "stable") -> dict:
-    payload = {"auto_update": bool(auto_update), "channel": channel or "stable"}
+def save_prefs(auto_update: bool, channel: str) -> dict:
+    payload = {"auto_update": bool(auto_update), "channel": channel}
     raw = json.dumps(payload, indent=2) + "\n"
     if os.geteuid() == 0:
-        dst = Path("/etc/saviaos-updater.json")
+        dst = USER_CFG_CANDIDATES[0]
         dst.write_text(raw, encoding="utf-8")
         os.chmod(dst, 0o644)
     else:
@@ -213,8 +217,10 @@ def save_prefs(auto_update: bool, channel: str = "stable") -> dict:
 
 
 def reload_live_components(reload_ui_server: bool = False) -> None:
-    # Recarrega barra, dock e HUD sem derrubar a sessão Wayland
+    # Recarrega barra, notificações, dock e HUD sem derrubar a sessão Wayland
+    # (savia-topbar e savia-notifyd reexecutam o próprio binário se ele mudou no disco)
     subprocess.run(["pkill", "-USR2", "-f", "/usr/local/bin/savia-topbar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["pkill", "-USR2", "-f", "/usr/local/bin/savia-notifyd"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(["pkill", "-USR2", "-f", "/usr/local/bin/savia-dock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run(["pkill", "-USR2", "-f", "/usr/local/bin/savia-hud"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if reload_ui_server:
@@ -240,7 +246,7 @@ def apply_update(force: bool = False, reload_ui_server: bool = False) -> dict:
 
         download_file(info["sha256sums_url"], sums_path, timeout=30)
         # Verificação criptográfica offline Ed25519 obrigatória por padrão (fail-closed)
-        require_sig = os.environ.get("SAVIAOS_ALLOW_UNSIGNED_OTA") != "1"
+        require_sig = signature_required()
         ed25519_verified = False
         pubkey_file = RELEASE_PUBKEY_PATH if RELEASE_PUBKEY_PATH.is_file() else (
             FALLBACK_PUBKEY_PATH if FALLBACK_PUBKEY_PATH.is_file() else None
@@ -411,19 +417,29 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
     if cmd == "config":
-        auto_val = load_prefs().get("auto_update", True)
+        prefs = load_prefs()
+        auto_val, channel = prefs["auto_update"], prefs["channel"]
         args = sys.argv[2:]
         for i, a in enumerate(args):
             if a == "--auto" and i + 1 < len(args):
                 auto_val = args[i + 1].lower() in ("1", "true", "yes", "on")
-        res = save_prefs(auto_val)
+            elif a == "--channel":
+                channel = args[i + 1] if i + 1 < len(args) else ""
+                if channel not in ("stable", "beta"):
+                    print(json.dumps({"ok": False, "error": "Canal inválido: use stable ou beta."}, ensure_ascii=False))
+                    return 2
+        if os.geteuid() != 0 and USER_CFG_CANDIDATES[0].exists():
+            # O arquivo em /etc tem precedência: gravar só no HOME não teria efeito
+            print(json.dumps({"ok": False, "error": "Execute com sudo: sudo savia-update config"}, ensure_ascii=False))
+            return 1
+        res = save_prefs(auto_val, channel)
         print(json.dumps(res, ensure_ascii=False))
         return 0
     if cmd == "rollback":
         res = rollback()
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
-    print("Uso: savia-update [status|check|apply [--auto|--force]|config --auto true|false|rollback]", file=sys.stderr)
+    print("Uso: savia-update [status|check|apply [--auto|--force]|config [--auto true|false] [--channel stable|beta]|rollback]", file=sys.stderr)
     return 2
 
 

@@ -37,6 +37,7 @@ ICON_DIR = Path("/usr/local/share/saviaos/icons")
 DOCS_DIR = Path.home() / "Documentos"
 TRASH_FILES = Path.home() / ".local/share/Trash/files"
 THEME_FILE = Path.home() / ".config/saviaos/theme.json"
+_STARTED_MTIME = os.stat(__file__).st_mtime
 
 
 def read_theme() -> str:
@@ -1445,7 +1446,7 @@ class AiosTopBar(Gtk.Window):
         self._setup_sni_watcher()
 
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self._test_open_first_tray)
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, self._apply_theme)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, self._on_reload_signal)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGHUP, lambda: (self._toggle_audio_popover(), True)[1])
         self.show_all()
 
@@ -1490,6 +1491,12 @@ class AiosTopBar(Gtk.Window):
             self._update_clock()
         if hasattr(self, "aios_tray_btn"):
             self._poll_agent_status()
+
+    def _on_reload_signal(self) -> bool:
+        # Após um OTA o binário no disco é outro: troca o processo sem precisar de novo login
+        if os.stat(__file__).st_mtime != _STARTED_MTIME:
+            os.execv(__file__, sys.argv)
+        return self._apply_theme()
 
     def _apply_theme(self) -> bool:
         mode = read_theme()
