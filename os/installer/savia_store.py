@@ -335,6 +335,13 @@ def list_jobs() -> list[dict[str, Any]]:
         return [dict(r) for r in rows]
 
 
+def pkexec_error(returncode: int) -> str:
+    """Mensagem para os códigos que o próprio pkexec devolve sem rodar o comando; vazio nos demais."""
+    if returncode in (126, 127):
+        return "Senha não confirmada. Se a janela de senha não abriu, saia da sessão e entre de novo."
+    return ""
+
+
 def _run_install_job(job_id: str, cmd: list[str]) -> None:
     try:
         proc = subprocess.Popen(
@@ -380,6 +387,8 @@ def _run_install_job(job_id: str, cmd: list[str]) -> None:
                 STORE_JOBS[job_id]["status"] = "done" if rc == 0 else "error"
                 STORE_JOBS[job_id]["pct"] = 100 if rc == 0 else pct
                 STORE_JOBS[job_id]["returncode"] = rc
+                if cmd[0] == "pkexec" and pkexec_error(rc):
+                    STORE_JOBS[job_id]["last_line"] = pkexec_error(rc)
                 STORE_JOBS[job_id]["finished_at"] = time.time()
     except Exception as exc:
         with _JOBS_LOCK:
@@ -394,7 +403,7 @@ def start_store_action(action: str, target_id: str) -> dict[str, Any]:
     if not _INSTALLER_BIN.is_file():
         return {"ok": False, "error": "Helper /usr/local/bin/savia-app-install não instalado neste sistema."}
 
-    prefix = ["sudo", "-n", str(_INSTALLER_BIN)] if (hasattr(os, "geteuid") and os.geteuid() != 0) else [str(_INSTALLER_BIN)]
+    prefix = ["pkexec", str(_INSTALLER_BIN)] if (hasattr(os, "geteuid") and os.geteuid() != 0) else [str(_INSTALLER_BIN)]
     title = target_id
 
     if target_id.startswith("apt:"):

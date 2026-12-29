@@ -83,7 +83,7 @@ def test_settings_api_keeps_saved_channel(tmp: Path) -> None:
                 headers={"Content-Type": "application/json", "X-Savia-Local": srv.LOCAL_API_TOKEN},
             )
             with mock.patch.object(srv, "Path", lambda *a: fake.get(str(a[0]), Path(*a))), \
-                    mock.patch.object(srv.subprocess, "run") as run:
+                    mock.patch.object(srv.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
                 res = json.load(urllib.request.urlopen(req, timeout=5))
             return res, run.call_args.args[0]
 

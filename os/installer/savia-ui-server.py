@@ -872,24 +872,11 @@ def _apply_linux_locale_live(norm: str) -> None:
     except Exception:
         pass
     try:
-        etc_content = f"LANG={norm}\nLC_MESSAGES={norm}\nLANGUAGE={language_val}\n"
-        subprocess.run(
-            ["sudo", "-n", "tee", "/etc/default/locale"],
-            input=etc_content.encode("utf-8"),
+        # Sem esperar: o localectl pede a senha pelo polkit, e a UI troca de idioma antes disso
+        subprocess.Popen(
+            ["localectl", "set-locale", f"LANG={norm}", f"LC_MESSAGES={norm}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=4,
-            check=False,
-        )
-    except Exception:
-        pass
-    try:
-        subprocess.run(
-            ["sudo", "-n", "localectl", "set-locale", f"LANG={norm}", f"LC_MESSAGES={norm}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=4,
-            check=False,
         )
     except Exception:
         pass
@@ -7440,15 +7427,19 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     except Exception:
                         continue
-            payload = json.dumps({"auto_update": auto_upd, "channel": channel}, indent=2) + "\n"
-            ucfg.parent.mkdir(parents=True, exist_ok=True)
-            ucfg.write_text(payload, encoding="utf-8")
             updater = Path("/usr/local/bin/savia-update")
             if updater.exists():
                 try:
-                    subprocess.run(["sudo", "-n", str(updater), "config", "--auto", "true" if auto_upd else "false", *(["--channel", new_channel] if new_channel else [])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-                except Exception:
-                    pass
+                    proc = subprocess.run(["pkexec", str(updater), "config", "--auto", "true" if auto_upd else "false", *(["--channel", new_channel] if new_channel else [])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+                    err = "" if proc.returncode == 0 else savia_store.pkexec_error(proc.returncode) or "Não foi possível salvar a preferência."
+                except Exception as e:
+                    err = str(e)
+                if err:
+                    self._json(500, {"ok": False, "error": err})
+                    return
+            payload = json.dumps({"auto_update": auto_upd, "channel": channel}, indent=2) + "\n"
+            ucfg.parent.mkdir(parents=True, exist_ok=True)
+            ucfg.write_text(payload, encoding="utf-8")
             self._json(200, {"ok": True, "auto_update": auto_upd, "channel": channel})
             return
 
@@ -7458,9 +7449,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": "savia-update não instalado."})
                 return
             try:
-                proc = subprocess.run(["sudo", "-n", str(updater), "apply"], capture_output=True, text=True, timeout=180)
+                proc = subprocess.run(["pkexec", str(updater), "apply"], capture_output=True, text=True, timeout=600)
                 raw = proc.stdout.strip()
-                res = json.loads(raw) if raw else {"ok": False, "error": (proc.stderr or "").strip() or "Execute `sudo savia-update apply` no terminal."}
+                res = json.loads(raw) if raw else {"ok": False, "error": savia_store.pkexec_error(proc.returncode) or (proc.stderr or "").strip() or "Execute `sudo savia-update apply` no terminal."}
                 self._json(200 if res.get("ok") else 500, res)
                 if res.get("ok") and res.get("updated"):
                     _schedule_self_reload(1.2)
@@ -7560,7 +7551,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 active = subprocess.run(["systemctl", "is-active", "--quiet", svc], timeout=5).returncode == 0
                 action = "stop" if active else "start"
-                res = subprocess.run(["sudo", "-n", "systemctl", action, svc], capture_output=True, text=True, timeout=10)
+                res = subprocess.run(["systemctl", action, svc], capture_output=True, text=True)
                 if res.returncode != 0:
                     self._json(403, {"ok": False, "action": action, "error": (res.stderr or "").strip() or "Permissão sudo não configurada para systemctl."})
                     return
@@ -8155,6 +8146,9 @@ if __name__ == "__main__":
         start_mesh_threads()
         threading.Thread(target=_agent_scheduler_loop, daemon=True).start()
         threading.Thread(target=_audio_rules_watcher, daemon=True).start()
+        # Logo após o OTA de uma versão antiga: usa a regra sudoers uma última vez para o savia-update removê-la e instalar o polkit
+        if not shutil.which("pkexec") and shutil.which("sudo") and Path("/usr/local/bin/savia-update").exists():
+            subprocess.Popen(["sudo", "-n", "/usr/local/bin/savia-update", "apply", "--auto"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         local_host = os.environ.get("SAVIAOS_LOCAL_HOST", "127.0.0.1")
         local_port = int(os.environ.get("SAVIAOS_PORT", "7777"))
         _HTTP_SERVER = _create_http_server(local_host, local_port, tls_ctx=None, mesh_only=False)

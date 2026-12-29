@@ -27,6 +27,8 @@ USER_CFG_CANDIDATES = [
     Path("/etc/saviaos-updater.json"),
     Path.home() / ".config/saviaos/updater.json",
 ]
+LEGACY_SUDOERS = [Path("/etc/sudoers.d/saviaos-updater"), Path("/etc/sudoers.d/saviaos-store")]
+HOMES = Path("/home")
 
 
 def arch_slug() -> str:
@@ -227,6 +229,25 @@ def reload_live_components(reload_ui_server: bool = False) -> None:
         subprocess.run(["pkill", "-HUP", "-f", "/usr/local/share/saviaos/savia-ui-server.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def migrate_to_polkit() -> None:
+    """Instalações antigas: tira o root sem senha (sudoers NOPASSWD) e prepara o pedido de senha do polkit."""
+    for rule in LEGACY_SUDOERS:
+        rule.unlink(missing_ok=True)
+    if not (shutil.which("pkexec") and shutil.which("lxpolkit")):
+        env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+        for args in (["update", "-qq"], ["install", "-y", "-qq", "--no-install-recommends", "polkitd", "pkexec", "lxpolkit"]):
+            subprocess.run(["apt-get", "-o", "DPkg::Lock::Timeout=120", *args], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        # O dbus relê a política antes de o usuário polkitd existir e recusaria o serviço até reiniciar
+        subprocess.run(["systemctl", "reload", "dbus"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for autostart in HOMES.glob("*/.config/labwc/autostart"):
+        owner = autostart.parents[2].stat()
+        # Como o dono do HOME: root seguiria um symlink plantado ali
+        subprocess.run(
+            ["sh", "-c", r'[ -f "$1" ] && ! grep -q lxpolkit "$1" && printf "\nlxpolkit >/dev/null 2>&1 &\n" >> "$1"', "sh", str(autostart)],
+            user=owner.st_uid, group=owner.st_gid, extra_groups=[], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+
 def apply_update(force: bool = False, reload_ui_server: bool = False) -> dict:
     if os.geteuid() != 0:
         return {"ok": False, "error": "Execute com sudo: sudo savia-update apply"}
@@ -308,11 +329,6 @@ def apply_update(force: bool = False, reload_ui_server: bool = False) -> dict:
                 symlink = Path("/usr/local/bin/savia")
                 symlink.unlink(missing_ok=True)
                 symlink.symlink_to("/usr/local/bin/saviaos")
-            if Path("/usr/local/bin/savia-app-install").exists():
-                sudo_store = Path("/etc/sudoers.d/saviaos-store")
-                if not sudo_store.exists():
-                    sudo_store.write_text("# Permite instalar e remover apps pela Mini Loja nativa\n%sudo ALL=(root) NOPASSWD: /usr/local/bin/savia-app-install\n", encoding="utf-8")
-                    os.chmod(sudo_store, 0o440)
 
         # Instala ativos de UI, ícones, wallpapers e catálogo
         share_src = extract_dir / "share" / "saviaos"
@@ -410,6 +426,8 @@ def main() -> int:
     if cmd == "apply":
         force = "--force" in sys.argv[2:]
         is_auto = "--auto" in sys.argv[2:]
+        if os.geteuid() == 0:
+            migrate_to_polkit()
         if is_auto and not load_prefs().get("auto_update", True):
             print(json.dumps({"ok": True, "skipped": True, "reason": "auto_update disabled"}))
             return 0
