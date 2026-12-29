@@ -1354,12 +1354,12 @@
                     <div class="mcp-item-sub">${esc(sub)}</div>
                   </div>
                 </div>
-                <button type="button" class="mcp-sw ${on ? 'on' : ''}" ${(!conn || !s.enabled) ? 'disabled' : ''} onclick="toggleChatMcp('${esc(s.id)}')" title="${on ? 'Desativar nesta conversa' : 'Ativar nesta conversa'}"></button>
+                <button type="button" class="mcp-sw ${on ? 'on' : ''}" ${(!conn || !s.enabled) ? 'disabled' : ''} data-id="${esc(s.id)}" onclick="toggleChatMcp(this.dataset.id)" title="${on ? 'Desativar nesta conversa' : 'Ativar nesta conversa'}"></button>
               </div>
               <div class="mcp-mode-seg">
-                <button type="button" class="${pm === 'read_only' ? 'active' : ''}" onclick="setChatMcpMode('${esc(s.id)}','read_only')">Leitura</button>
-                <button type="button" class="${pm === 'request_review' ? 'active' : ''}" onclick="setChatMcpMode('${esc(s.id)}','request_review')">Revisão</button>
-                <button type="button" class="${pm === 'auto' ? 'active' : ''}" onclick="setChatMcpMode('${esc(s.id)}','auto')">Auto</button>
+                <button type="button" class="${pm === 'read_only' ? 'active' : ''}" data-id="${esc(s.id)}" onclick="setChatMcpMode(this.dataset.id,'read_only')">Leitura</button>
+                <button type="button" class="${pm === 'request_review' ? 'active' : ''}" data-id="${esc(s.id)}" onclick="setChatMcpMode(this.dataset.id,'request_review')">Revisão</button>
+                <button type="button" class="${pm === 'auto' ? 'active' : ''}" data-id="${esc(s.id)}" onclick="setChatMcpMode(this.dataset.id,'auto')">Auto</button>
               </div>
             </div>`;
         }).join('');
@@ -1412,7 +1412,7 @@
         const chk = isSel
           ? '<svg class="combo-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>'
           : '';
-        return `<button type="button" role="option" aria-selected="${isSel}" class="combo-opt${isSel ? ' selected' : ''}" onclick="selectEngine('${esc(e.id)}')">
+        return `<button type="button" role="option" aria-selected="${isSel}" class="combo-opt${isSel ? ' selected' : ''}" data-id="${esc(e.id)}" onclick="selectEngine(this.dataset.id)">
           <span class="combo-opt-left"><span class="combo-dot"></span><span class="combo-opt-name">${esc(fmtLabel(e))}</span></span>
           <span class="combo-opt-right"><span class="combo-tag">${tag}</span>${chk}</span>
         </button>`;
