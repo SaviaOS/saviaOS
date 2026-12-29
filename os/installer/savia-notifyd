@@ -27,6 +27,7 @@ except Exception:
     savia_i18n = None
 
 THEME_FILE = Path.home() / ".config/saviaos/theme.json"
+_STARTED_MTIME = os.stat(__file__).st_mtime
 INGEST_URL = "http://127.0.0.1:7777/api/inbox/ingest"
 
 NOTIF_XML = """
@@ -200,7 +201,13 @@ class SaviaNotifyDaemon:
             None,
             None,
         )
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, self._apply_theme)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, self._on_reload_signal)
+
+    def _on_reload_signal(self) -> bool:
+        # Após um OTA o binário no disco é outro: troca o processo sem precisar de novo login
+        if os.stat(__file__).st_mtime != _STARTED_MTIME:
+            os.execv(__file__, sys.argv)
+        return self._apply_theme()
 
     def _apply_theme(self) -> bool:
         self._css_prov.load_from_data(CSS_LIGHT if read_theme() == "light" else CSS_DARK)
